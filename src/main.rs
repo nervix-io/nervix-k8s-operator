@@ -3,6 +3,7 @@ mod controller;
 mod initial_parameters;
 mod interconnect_tls;
 mod manifests;
+mod node_tags;
 
 use clap::{Parser, Subcommand};
 use kube::{Client, CustomResourceExt};

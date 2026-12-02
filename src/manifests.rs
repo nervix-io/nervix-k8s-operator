@@ -24,6 +24,7 @@ use crate::{
         NervixClusterStatus, NervixNodeStatus, SecretKeyRef,
     },
     interconnect_tls,
+    node_tags::NodeTagArguments,
 };
 
 const APP_NAME: &str = "nervix";
@@ -35,6 +36,7 @@ const LOCAL_SESSION_ENDPOINT: &str = "http://127.0.0.1:47391";
 /// Holds the default user's initial password, only in the bootstrap pod and only while the
 /// cluster initializes.
 const INITIAL_PASSWORD_ENV: &str = "NERVIX_INIT_DEFAULT_USER_PASSWORD";
+const COMMON_NODE_TAGS_ENV: &str = "NERVIX_OPERATOR_COMMON_NODE_TAGS";
 const GRPC_PORT: i32 = 47391;
 const INTERCONNECT_PORT: i32 = 47395;
 const HTTP_PORT: i32 = 8080;
@@ -187,7 +189,11 @@ pub fn node_local_service(
     }
 }
 
-pub fn stateful_set(cluster: &NervixCluster, mode: StatefulSetMode) -> StatefulSet {
+pub(crate) fn stateful_set(
+    cluster: &NervixCluster,
+    mode: StatefulSetMode,
+    tags: &NodeTagArguments,
+) -> StatefulSet {
     let name = cluster.name_any();
     let spec = &cluster.spec;
     let labels = component_labels(cluster, "application");
@@ -219,7 +225,7 @@ pub fn stateful_set(cluster: &NervixCluster, mode: StatefulSetMode) -> StatefulS
                         ..Default::default()
                     }),
                     termination_grace_period_seconds: Some(TERMINATION_GRACE_PERIOD_SECONDS),
-                    containers: vec![container(cluster, mode)],
+                    containers: vec![container(cluster, mode, tags)],
                     volumes: Some(vec![Volume {
                         name: INTERCONNECT_TLS_VOLUME.to_string(),
                         secret: Some(SecretVolumeSource {
@@ -303,7 +309,7 @@ fn node_status(namespace: &str, cluster: &NervixCluster, ordinal: i32) -> Nervix
     }
 }
 
-fn container(cluster: &NervixCluster, mode: StatefulSetMode) -> Container {
+fn container(cluster: &NervixCluster, mode: StatefulSetMode, tags: &NodeTagArguments) -> Container {
     let spec = &cluster.spec;
     let mut env = vec![
         field_env("POD_NAMESPACE", "metadata.namespace"),
@@ -323,6 +329,7 @@ fn container(cluster: &NervixCluster, mode: StatefulSetMode) -> Container {
     {
         env.push(secret_env(INITIAL_PASSWORD_ENV, secret_ref));
     }
+    let tag_setup = node_tags_setup(tags, &mut env);
 
     Container {
         name: CONTAINER_NAME.to_string(),
@@ -338,7 +345,7 @@ fn container(cluster: &NervixCluster, mode: StatefulSetMode) -> Container {
         command: Some(vec![
             "/bin/sh".to_string(),
             "-ec".to_string(),
-            startup_script(cluster),
+            startup_script(cluster, &tag_setup),
         ]),
         env: Some(env),
         ports: Some(vec![
@@ -383,11 +390,51 @@ fn container(cluster: &NervixCluster, mode: StatefulSetMode) -> Container {
     }
 }
 
+/// Select the complete tag argument after the script computes the pod's Nervix node number.
+/// User tag text stays in environment values. Only the node number enters the shell script.
+fn node_tags_setup(tags: &NodeTagArguments, env: &mut Vec<EnvVar>) -> String {
+    if tags.common.is_empty() && tags.by_number.is_empty() {
+        return String::new();
+    }
+    env.push(node_tags_env(
+        COMMON_NODE_TAGS_ENV.to_string(),
+        &tags.common,
+    ));
+
+    let mut script = String::from("case \"$node_number\" in\n");
+    for (number, value) in &tags.by_number {
+        let name = format!("NERVIX_OPERATOR_NODE_TAGS_{number}");
+        let arm = format!("  {number}) node_tags=\"${name}\" ;;\n");
+        script.push_str(&arm);
+        env.push(node_tags_env(name, value));
+    }
+    let default = format!("  *) node_tags=\"${COMMON_NODE_TAGS_ENV}\" ;;\n");
+    script.push_str(&default);
+    script.push_str(
+        r#"esac
+set --
+if [ -n "$node_tags" ]; then
+  set -- --node-tags "$node_tags"
+fi
+"#,
+    );
+    script
+}
+
+fn node_tags_env(name: String, value: &str) -> EnvVar {
+    EnvVar {
+        name,
+        // The kubelet reduces each escaped dollar to a literal one in the pod's environment.
+        value: Some(value.replace('$', "$$")),
+        ..Default::default()
+    }
+}
+
 /// The command every node pod starts Nervix with. It passes no cluster parameter: options that seed
 /// cluster parameters are legal only on the first start of a new cluster, so every start of every
 /// pod, the bootstrap pod's included, uses the cluster's committed parameters. The operator commits
 /// the requested initial parameters while it initializes the cluster; see `initial_parameters`.
-fn startup_script(cluster: &NervixCluster) -> String {
+fn startup_script(cluster: &NervixCluster, tag_setup: &str) -> String {
     let name = cluster.name_any();
     let cluster_id = cluster.spec.resolved_cluster_id(&name);
     let headless = headless_service_name(cluster);
@@ -412,6 +459,7 @@ fn startup_script(cluster: &NervixCluster) -> String {
     let ca_file = interconnect_tls::CA_FILE;
     let certificate_suffix = interconnect_tls::CERTIFICATE_SUFFIX;
     let private_key_suffix = interconnect_tls::PRIVATE_KEY_SUFFIX;
+    let tag_arguments = if tag_setup.is_empty() { "" } else { " \"$@\"" };
 
     format!(
         r#"ordinal="${{HOSTNAME##*-}}"
@@ -423,7 +471,7 @@ if [ "${{ordinal}}" = "0" ]; then
 else
   bootstrap_args="--cluster-bootstrap-host {name}-0.{headless}.${{POD_NAMESPACE}}.svc.cluster.local:47395"
 fi
-
+{tag_setup}
 exec /usr/local/bin/nervix-server \
   --addr 0.0.0.0:47391 \
   --grpc-mode http \
@@ -442,7 +490,7 @@ exec /usr/local/bin/nervix-server \
   --interconnect-tls-key "{tls_directory}/${{node_id}}{private_key_suffix}" \
   --db-path /var/lib/nervix/db \
   --shutdown-timeout {SHUTDOWN_TIMEOUT_SECONDS}s \
-  ${{bootstrap_args}}
+  ${{bootstrap_args}}{tag_arguments}
 "#
     )
 }
@@ -642,6 +690,11 @@ mod tests {
 
     use super::*;
 
+    fn stateful_set(cluster: &NervixCluster, mode: StatefulSetMode) -> StatefulSet {
+        let tags = NodeTagArguments::from_spec(&cluster.spec).expect("the test tags are valid");
+        super::stateful_set(cluster, mode, &tags)
+    }
+
     #[test]
     fn stateful_set_pod_labels_satisfy_service_selector() {
         let cluster = cluster();
@@ -689,7 +742,7 @@ mod tests {
 
     #[test]
     fn startup_script_bootstraps_only_first_node() {
-        let script = startup_script(&cluster());
+        let script = startup_script(&cluster(), "");
 
         assert!(script.contains("--allow-bootstrap"));
         assert!(script.contains("--cluster-bootstrap-host nervix-0.nervix-headless.${POD_NAMESPACE}.svc.cluster.local:47395"));
@@ -700,11 +753,91 @@ mod tests {
     }
 
     #[test]
+    fn startup_passes_shared_and_overridden_tags_to_the_matching_pod() {
+        let spec = serde_yaml::from_str(
+            "image: nervix:test\nnodeTags: {pool: general, zone: local}\nnodes:\n  - name: node-2\n    tags: {pool: analytics, role: 'data jobs=active'}\n",
+        )
+        .expect("a tag example deserializes");
+        let cluster = NervixCluster::new("nervix", spec);
+        let set = stateful_set(&cluster, StatefulSetMode::Running);
+        let pod = set.spec.unwrap().template.spec.unwrap();
+        let container = &pod.containers[0];
+
+        assert_eq!(
+            startup_node_tags(container, 0).as_deref(),
+            Some("pool=general,zone=local")
+        );
+        assert_eq!(
+            startup_node_tags(container, 1).as_deref(),
+            Some("pool=analytics,role=data jobs=active,zone=local")
+        );
+        assert_eq!(
+            startup_node_tags(container, 2).as_deref(),
+            Some("pool=general,zone=local")
+        );
+    }
+
+    #[test]
+    fn changing_per_node_tags_changes_the_template_and_passes_literal_text() {
+        let mut cluster = cluster();
+        let before = stateful_set(&cluster, StatefulSetMode::Running)
+            .spec
+            .unwrap()
+            .template;
+        let value = "QA team's jobs $(HOST_IP) cost=$4";
+        cluster.spec.nodes.push(crate::api::NodeSpec {
+            name: "node-2".into(),
+            tags: BTreeMap::from([("role".into(), value.into())]),
+        });
+        let after = stateful_set(&cluster, StatefulSetMode::Running)
+            .spec
+            .unwrap()
+            .template;
+        assert_ne!(before, after);
+        let container = &after.spec.unwrap().containers[0];
+        assert_eq!(startup_node_tags(container, 0), None);
+        assert_eq!(
+            startup_node_tags(container, 1),
+            Some(format!("role={value}"))
+        );
+        assert!(container.env.as_ref().unwrap().iter().any(|env| {
+            env.value.as_deref() == Some("role=QA team's jobs $$(HOST_IP) cost=$$4")
+        }));
+    }
+
+    fn startup_node_tags(container: &Container, ordinal: u32) -> Option<String> {
+        let command = container.command.as_ref().expect("the pod has a command");
+        // Keep the generated script but record the arguments in place of starting a server.
+        let script = command[2].replacen("exec /usr/local/bin/nervix-server", "printf '%s\\n'", 1);
+        let mut shell = std::process::Command::new(&command[0]);
+        shell.args([&command[1], &script]);
+        shell.env("HOSTNAME", format!("nervix-{ordinal}"));
+        shell.env("HOST_IP", "127.0.0.1");
+        shell.env("POD_NAMESPACE", "nervix");
+        for env in container.env.iter().flatten() {
+            if let Some(value) = &env.value {
+                // Kubernetes resolves its own dollar escapes before starting the command.
+                shell.env(&env.name, value.replace("$$", "$"));
+            }
+        }
+        let output = shell.output().expect("the generated startup command ran");
+        assert!(output.status.success(), "{output:?}");
+        let arguments = String::from_utf8(output.stdout).expect("the arguments are text");
+        let mut arguments = arguments.lines();
+        while let Some(argument) = arguments.next() {
+            if argument == "--node-tags" {
+                return arguments.next().map(str::to_string);
+            }
+        }
+        None
+    }
+
+    #[test]
     fn startup_script_seeds_no_cluster_parameter() {
         let mut cluster = cluster();
         cluster.spec.initial_cluster_parameters.replica_count = Some(2);
 
-        let script = startup_script(&cluster);
+        let script = startup_script(&cluster, "");
 
         assert!(!script.contains("--replica-count"));
         assert!(!script.contains("REPLICA_COUNT"));
@@ -754,7 +887,7 @@ mod tests {
 
     #[test]
     fn startup_script_passes_each_node_its_interconnect_credentials() {
-        let script = startup_script(&cluster());
+        let script = startup_script(&cluster(), "");
 
         assert!(script.contains("--interconnect-tls-ca /etc/nervix/interconnect/ca.pem"));
         assert!(
@@ -811,7 +944,7 @@ mod tests {
             .template
             .spec
             .expect("pod spec exists");
-        let script = startup_script(&cluster());
+        let script = startup_script(&cluster(), "");
 
         assert!(script.contains("--shutdown-timeout 600s"));
         assert_eq!(pod.termination_grace_period_seconds, Some(720));
@@ -962,6 +1095,8 @@ mod tests {
                     key: "password".to_string(),
                 }),
                 initial_cluster_parameters: Default::default(),
+                node_tags: Default::default(),
+                nodes: Vec::new(),
                 storage: "20Gi".to_string(),
                 log_filter: None,
                 local_access: Some(LocalAccessSpec {

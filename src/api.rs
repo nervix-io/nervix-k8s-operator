@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
 use kube::CustomResource;
 use schemars::JsonSchema;
@@ -24,6 +26,13 @@ pub struct NervixClusterSpec {
     pub replicas: i32,
     #[serde(default)]
     pub cluster_id: Option<String>,
+    /// Tags to give every Nervix node.
+    #[serde(default)]
+    pub node_tags: BTreeMap<String, String>,
+    /// Tags to add or replace for named Nervix nodes, starting with node-1.
+    #[serde(default)]
+    #[schemars(extend("x-kubernetes-list-type" = "map", "x-kubernetes-list-map-keys" = ["name"]))]
+    pub nodes: Vec<NodeSpec>,
     /// Secret key used only while initializing the default user on a new cluster.
     #[serde(default)]
     pub initial_default_user_password_secret_ref: Option<SecretKeyRef>,
@@ -43,6 +52,14 @@ pub struct NervixClusterSpec {
     pub local_access: Option<LocalAccessSpec>,
     #[serde(default)]
     pub resources: ResourceSpec,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+pub struct NodeSpec {
+    /// The Nervix node name, such as node-1 for the first pod.
+    pub name: String,
+    /// Tags that add to or replace the cluster-wide tags for this node.
+    pub tags: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
