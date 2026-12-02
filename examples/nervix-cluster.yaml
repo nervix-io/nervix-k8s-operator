@@ -21,6 +21,14 @@ spec:
   image: ghcr.io/nervix-io/nervix:debian-latest
   replicas: 3
   clusterId: nervix-kube
+  nodeTags:
+    pool: general
+    zone: local
+  nodes:
+    - name: node-2
+      tags:
+        pool: analytics
+        role: data jobs
   initialClusterParameters:
     replicaCount: 2
   initialDefaultUserPasswordSecretRef:

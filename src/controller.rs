@@ -6,7 +6,7 @@ use k8s_openapi::{
         apps::v1::StatefulSet,
         core::v1::{Pod, Secret, Service},
     },
-    apimachinery::pkg::apis::meta::v1::Time,
+    apimachinery::pkg::apis::meta::v1::{Condition, Time},
     jiff::Timestamp,
 };
 use kube::{
@@ -24,11 +24,13 @@ use crate::{
     initial_parameters::{self, BootstrapPodCli, Commitment},
     interconnect_tls::{self, ClusterAuthority, CredentialsError},
     manifests::{self, StatefulSetMode},
+    node_tags::{NodeTagArguments, NodeTagsError},
 };
 
 /// How soon the operator tries again to commit the initial cluster parameters after an attempt
 /// left them uncommitted.
 const UNCOMMITTED_PARAMETERS_RETRY: Duration = Duration::from_secs(10);
+const NODE_TAGS_CONDITION: &str = "NodeTagsValid";
 
 #[derive(Clone)]
 struct Context {
@@ -76,11 +78,18 @@ async fn reconcile(cluster: Arc<NervixCluster>, context: Arc<Context>) -> Result
         .namespace()
         .ok_or_else(|| Error::MissingNamespace(cluster.name_any()))?;
     let client = context.client.clone();
+    let clusters = Api::<NervixCluster>::namespaced(client.clone(), &namespace);
+    let tags = match NodeTagArguments::from_spec(&cluster.spec) {
+        Ok(tags) => tags,
+        Err(error) => {
+            report_invalid_node_tags(&clusters, &cluster, &error).await?;
+            return Ok(Action::await_change());
+        }
+    };
     let services = Api::<Service>::namespaced(client.clone(), &namespace);
     let secrets = Api::<Secret>::namespaced(client.clone(), &namespace);
     let stateful_sets = Api::<StatefulSet>::namespaced(client.clone(), &namespace);
-    let pods = Api::<Pod>::namespaced(client.clone(), &namespace);
-    let clusters = Api::<NervixCluster>::namespaced(client, &namespace);
+    let pods = Api::<Pod>::namespaced(client, &namespace);
     let apply = PatchParams::apply("nervix-k8s-operator").force();
 
     apply_service(&services, &apply, manifests::headless_service(&cluster)).await?;
@@ -136,7 +145,7 @@ async fn reconcile(cluster: Arc<NervixCluster>, context: Arc<Context>) -> Result
         .as_ref()
         .and_then(|status| status.initial_cluster_parameters.clone());
     let stateful_set_mode = stateful_set_mode(initialization_phase);
-    let stateful_set = manifests::stateful_set(&cluster, stateful_set_mode);
+    let stateful_set = manifests::stateful_set(&cluster, stateful_set_mode, &tags);
     let stateful_set_name = stateful_set.name_any();
     let desired_stateful_set_replicas = stateful_set
         .spec
@@ -191,7 +200,7 @@ async fn reconcile(cluster: Arc<NervixCluster>, context: Arc<Context>) -> Result
                 apply_stateful_set(
                     &stateful_sets,
                     &apply,
-                    manifests::stateful_set(&cluster, StatefulSetMode::RemovingCredentials),
+                    manifests::stateful_set(&cluster, StatefulSetMode::RemovingCredentials, &tags),
                 )
                 .await?;
                 return Ok(Action::requeue(Duration::from_secs(2)));
@@ -211,7 +220,7 @@ async fn reconcile(cluster: Arc<NervixCluster>, context: Arc<Context>) -> Result
                 apply_stateful_set(
                     &stateful_sets,
                     &apply,
-                    manifests::stateful_set(&cluster, StatefulSetMode::Running),
+                    manifests::stateful_set(&cluster, StatefulSetMode::Running, &tags),
                 )
                 .await?;
                 return Ok(Action::requeue(Duration::from_secs(2)));
@@ -339,6 +348,63 @@ async fn patch_status(
     Ok(())
 }
 
+async fn report_invalid_node_tags(
+    clusters: &Api<NervixCluster>,
+    cluster: &NervixCluster,
+    error: &NodeTagsError,
+) -> Result<(), Error> {
+    let previous = cluster
+        .status
+        .as_ref()
+        .map(|status| status.conditions.as_slice())
+        .unwrap_or_default();
+    let conditions = node_tag_refusal_conditions(
+        previous,
+        cluster.metadata.generation,
+        error,
+        Time(Timestamp::now()),
+    );
+    if conditions != previous {
+        clusters
+            .patch_status(
+                &cluster.name_any(),
+                &PatchParams::default(),
+                &Patch::Merge(json!({ "status": { "conditions": conditions } })),
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+fn node_tag_refusal_conditions(
+    previous: &[Condition],
+    generation: Option<i64>,
+    error: &NodeTagsError,
+    now: Time,
+) -> Vec<Condition> {
+    let mut refusal = Condition {
+        type_: NODE_TAGS_CONDITION.to_string(),
+        status: "False".to_string(),
+        reason: "InvalidNodeTags".to_string(),
+        message: error.to_string(),
+        observed_generation: generation,
+        last_transition_time: now,
+    };
+    let mut conditions = previous.to_vec();
+    if let Some(condition) = conditions
+        .iter_mut()
+        .find(|c| c.type_ == NODE_TAGS_CONDITION)
+    {
+        if condition.status == refusal.status {
+            refusal.last_transition_time = condition.last_transition_time.clone();
+        }
+        *condition = refusal;
+    } else {
+        conditions.push(refusal);
+    }
+    conditions
+}
+
 fn initialization_phase(cluster: &NervixCluster) -> Option<NervixClusterInitializationPhase> {
     match cluster
         .status
@@ -420,13 +486,92 @@ async fn prune_local_services(
 
 #[cfg(test)]
 mod tests {
+    use std::convert::Infallible;
+
     use k8s_openapi::{
         api::apps::v1::StatefulSetStatus, apimachinery::pkg::apis::meta::v1::ObjectMeta,
     };
+    use kube::client::Body;
 
     use crate::api::{NervixClusterSpec, NervixClusterStatus, SecretKeyRef};
 
     use super::*;
+
+    #[tokio::test]
+    async fn invalid_node_tags_update_only_the_resource_status() {
+        let mut cluster = cluster();
+        cluster.metadata.namespace = Some("nervix".to_string());
+        cluster.metadata.generation = Some(4);
+        cluster
+            .spec
+            .node_tags
+            .insert("pool".to_string(), "two,values".to_string());
+        let response = serde_json::to_vec(&cluster).expect("the resource serializes");
+        let service = tower::service_fn(move |request: http::Request<Body>| {
+            let response = response.clone();
+            async move {
+                assert_eq!(request.method(), http::Method::PATCH);
+                assert_eq!(
+                    request.uri().path(),
+                    "/apis/nervix.io/v1alpha1/namespaces/nervix/nervixclusters/nervix/status"
+                );
+                let body = request
+                    .into_body()
+                    .collect_bytes()
+                    .await
+                    .expect("a status patch body");
+                let patch: serde_json::Value =
+                    serde_json::from_slice(&body).expect("the patch is JSON");
+                let condition = &patch["status"]["conditions"][0];
+                assert_eq!(condition["type"], NODE_TAGS_CONDITION);
+                assert_eq!(condition["status"], "False");
+                assert_eq!(condition["observedGeneration"], 4);
+                assert!(condition["message"].as_str().unwrap().contains("\"pool\""));
+                Ok::<_, Infallible>(http::Response::new(Body::from(response)))
+            }
+        });
+        let client = Client::new(service, "nervix");
+        let action = reconcile(Arc::new(cluster), Arc::new(Context { client }))
+            .await
+            .expect("the controller reports the refusal");
+        assert_eq!(action, Action::await_change());
+    }
+
+    #[test]
+    fn a_resource_with_an_invalid_tag_reports_the_tag_and_preserves_other_conditions() {
+        let mut cluster = cluster();
+        cluster
+            .spec
+            .node_tags
+            .insert("Pool".to_string(), "analytics".to_string());
+        let error = NodeTagArguments::from_spec(&cluster.spec).expect_err("the key is invalid");
+        let earlier = Time("2026-05-01T00:00:00Z".parse().unwrap());
+        let later = Time("2026-05-02T00:00:00Z".parse().unwrap());
+        let committed = Condition {
+            type_: initial_parameters::CONDITION_TYPE.to_string(),
+            status: "True".to_string(),
+            reason: "Committed".to_string(),
+            message: "The settings are committed.".to_string(),
+            observed_generation: Some(1),
+            last_transition_time: earlier.clone(),
+        };
+        let first = node_tag_refusal_conditions(
+            std::slice::from_ref(&committed),
+            Some(2),
+            &error,
+            earlier.clone(),
+        );
+        assert_eq!(first[0], committed);
+        assert_eq!(first[1].type_, NODE_TAGS_CONDITION);
+        assert_eq!(first[1].status, "False");
+        assert_eq!(first[1].reason, "InvalidNodeTags");
+        assert!(first[1].message.contains("spec.nodeTags tag \"Pool\""));
+        assert_eq!(first[1].observed_generation, Some(2));
+        let repeated = node_tag_refusal_conditions(&first, Some(3), &error, later);
+        assert_eq!(repeated.len(), 2);
+        assert_eq!(repeated[1].observed_generation, Some(3));
+        assert_eq!(repeated[1].last_transition_time, earlier);
+    }
 
     #[test]
     fn initialization_phase_starts_only_when_a_password_secret_is_configured() {
@@ -507,6 +652,8 @@ mod tests {
                 cluster_id: None,
                 initial_default_user_password_secret_ref: None,
                 initial_cluster_parameters: Default::default(),
+                node_tags: Default::default(),
+                nodes: Vec::new(),
                 storage: "20Gi".to_string(),
                 log_filter: None,
                 local_access: None,

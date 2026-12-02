@@ -48,6 +48,10 @@ yourself, or the API server drops the fields it does not know:
 kubectl apply -f ./nervix-k8s-operator/charts/nervix-k8s-operator/crds/nervixclusters.nervix.io.yaml
 ```
 
+The updated CRD accepts `spec.nodeTags` for tags shared by every node and
+`spec.nodes` for each named node's overrides. See the
+[node tags example](../../README.md#node-tags).
+
 The chart's RBAC lets the operator get, create and patch Secrets, which hold
 each cluster's interconnect CA and its nodes' interconnect certificates, and
 exec into pods, which it does to commit a new cluster's initial parameters

@@ -16,7 +16,7 @@ cluster. Each custom resource owns one Nervix application cluster and reconciles
 
 This mirrors the static manifest `kube/resources/nervix.yaml` in the
 [Nervix repository](https://github.com/nervix-io/nervix), but makes the cluster
-name, image, replica count, storage, resource requests, and NodePorts declarative.
+name, image, replica count, node tags, storage, resource requests, and NodePorts declarative.
 
 ## Local development
 
@@ -62,6 +62,14 @@ spec:
   image: ghcr.io/nervix-io/nervix:debian-latest
   replicas: 3
   clusterId: nervix-kube
+  nodeTags:
+    pool: general
+    zone: local
+  nodes:
+    - name: node-2
+      tags:
+        pool: analytics
+        role: data jobs
   initialClusterParameters:
     replicaCount: 2
   initialDefaultUserPasswordSecretRef:
@@ -87,6 +95,24 @@ waits for the clean revision to become ready, and only then scales to
 Multiple Nervix clusters are controlled by creating multiple `NervixCluster`
 objects, usually in separate namespaces or with distinct names in the same
 namespace.
+
+## Node tags
+
+`spec.nodeTags` gives every node the same starting set of tags. Each entry in `spec.nodes`
+adds tags or replaces values for one Nervix node. Names follow pod order, so pod `nervix-0`
+runs `node-1` and pod `nervix-1` runs `node-2`. In the example, every node has `zone=local`.
+The second node has `pool=analytics` and `role=data jobs`, while the other nodes have
+`pool=general`.
+
+Keys start with a lower-case ASCII letter or digit and contain up to 63 bytes of those
+characters or `.`, `_` and `-`. Values are strings of 1 to 255 bytes without commas,
+control characters or line separators. A node can have up to 64 tags after its overrides.
+The `NodeTagsValid` condition identifies an invalid tag, and the operator skips applying
+that configuration until it is corrected.
+
+Changing the effective tags updates the pod template and rolls the StatefulSet. Nervix
+announces the new tags as each node restarts. Run `SHOW NODES FORMAT JSON;` to inspect
+the committed tags.
 
 ## Cluster parameters
 

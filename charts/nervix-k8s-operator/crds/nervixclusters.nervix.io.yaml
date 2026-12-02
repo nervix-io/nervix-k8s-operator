@@ -5,7 +5,6 @@ metadata:
 spec:
   group: nervix.io
   names:
-    categories: []
     kind: NervixCluster
     plural: nervixclusters
     shortNames:
@@ -100,6 +99,33 @@ spec:
                 logFilter:
                   nullable: true
                   type: string
+                nodeTags:
+                  additionalProperties:
+                    type: string
+                  default: {}
+                  description: Tags to give every Nervix node.
+                  type: object
+                nodes:
+                  default: []
+                  description: Tags to add or replace for named Nervix nodes, starting with node-1.
+                  items:
+                    properties:
+                      name:
+                        description: The Nervix node name, such as node-1 for the first pod.
+                        type: string
+                      tags:
+                        additionalProperties:
+                          type: string
+                        description: Tags that add to or replace the cluster-wide tags for this node.
+                        type: object
+                    required:
+                      - name
+                      - tags
+                    type: object
+                  type: array
+                  x-kubernetes-list-map-keys:
+                    - name
+                  x-kubernetes-list-type: map
                 replicas:
                   default: 3
                   format: int32
