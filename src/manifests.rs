@@ -880,7 +880,7 @@ mod tests {
 
         let script = startup_script(&cluster, "");
 
-        assert!(!script.contains("--replica-count"));
+        assert!(!script.contains("--runtime-state-replica-count"));
         assert!(!script.contains("RUNTIME_STATE_REPLICA_COUNT"));
     }
 
