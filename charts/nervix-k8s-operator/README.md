@@ -15,7 +15,7 @@ helm upgrade --install nervix-k8s-operator \
 ```
 
 The chart currently defaults the operator image tag to `latest`. The smoke-test
-`NervixCluster` uses `ghcr.io/nervix-io/nervix:debian-latest`, which is the
+`NervixCluster` uses `ghcr.io/nervix-io/nervix:al2023-latest`, which is the
 current rolling Nervix image tag while the project has no stable image releases.
 
 With local access enabled, the shared entry service exposes gRPC on NodePort

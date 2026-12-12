@@ -473,9 +473,9 @@ else
 fi
 {tag_setup}
 exec /usr/local/bin/nervix-server \
-  --addr 0.0.0.0:47391 \
-  --grpc-mode http \
-  --grpc-advertise-addr {grpc_advertise} \
+  --client-session-grpc-server-http-listen-addr 0.0.0.0:47391 \
+  --client-session-grpc-server-transport-mode http \
+  --client-session-grpc-server-http-advertise-addr {grpc_advertise} \
   --http-listen-addr 0.0.0.0:8080 \
   --https-listen-addr 0.0.0.0:8443 \
   --observability-listen-addr 0.0.0.0:9090 \
@@ -753,6 +753,36 @@ mod tests {
     }
 
     #[test]
+    fn rendered_pods_name_the_native_session_server_and_advertise_their_node_ports() {
+        let set = stateful_set(&cluster(), StatefulSetMode::Running);
+        let pod = set.spec.unwrap().template.spec.unwrap();
+        let container = &pod.containers[0];
+
+        for ordinal in 0..3 {
+            let arguments = startup_arguments(container, ordinal);
+            let value_of = |name: &str| {
+                let position = arguments
+                    .iter()
+                    .position(|argument| argument == name)
+                    .unwrap_or_else(|| panic!("the rendered command omits {name}"));
+                arguments[position + 1].as_str()
+            };
+            assert_eq!(
+                value_of("--client-session-grpc-server-http-listen-addr"),
+                "0.0.0.0:47391"
+            );
+            assert_eq!(
+                value_of("--client-session-grpc-server-transport-mode"),
+                "http"
+            );
+            assert_eq!(
+                value_of("--client-session-grpc-server-http-advertise-addr"),
+                format!("127.0.0.1:{}", 31391 + ordinal),
+            );
+        }
+    }
+
+    #[test]
     fn startup_passes_shared_and_overridden_tags_to_the_matching_pod() {
         let spec = serde_yaml::from_str(
             "image: nervix:test\nnodeTags: {pool: general, zone: local}\nnodes:\n  - name: node-2\n    tags: {pool: analytics, role: 'data jobs=active'}\n",
@@ -805,7 +835,7 @@ mod tests {
         }));
     }
 
-    fn startup_node_tags(container: &Container, ordinal: u32) -> Option<String> {
+    fn startup_arguments(container: &Container, ordinal: u32) -> Vec<String> {
         let command = container.command.as_ref().expect("the pod has a command");
         // Keep the generated script but record the arguments in place of starting a server.
         let script = command[2].replacen("exec /usr/local/bin/nervix-server", "printf '%s\\n'", 1);
@@ -822,11 +852,19 @@ mod tests {
         }
         let output = shell.output().expect("the generated startup command ran");
         assert!(output.status.success(), "{output:?}");
-        let arguments = String::from_utf8(output.stdout).expect("the arguments are text");
-        let mut arguments = arguments.lines();
+        String::from_utf8(output.stdout)
+            .expect("the arguments are text")
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn startup_node_tags(container: &Container, ordinal: u32) -> Option<String> {
+        let arguments = startup_arguments(container, ordinal);
+        let mut arguments = arguments.iter();
         while let Some(argument) = arguments.next() {
             if argument == "--node-tags" {
-                return arguments.next().map(str::to_string);
+                return arguments.next().cloned();
             }
         }
         None

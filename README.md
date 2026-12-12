@@ -59,7 +59,7 @@ metadata:
   name: nervix
   namespace: nervix
 spec:
-  image: ghcr.io/nervix-io/nervix:debian-latest
+  image: ghcr.io/nervix-io/nervix:al2023-latest
   replicas: 3
   clusterId: nervix-kube
   nodeTags:

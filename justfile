@@ -1,7 +1,7 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
 image_repo := "ghcr.io/nervix-io/nervix-k8s-operator"
-image_tag := image_repo + ":debian-latest"
+image_tag := image_repo + ":latest"
 
 fmt:
     cargo fmt
@@ -43,9 +43,11 @@ docker-build tag=image_tag platform="linux/amd64" push="false":
     for image_tag in {{ tag }}; do
         tag_flags+=("-t" "${image_tag}")
     done
+    revision="$(git rev-parse HEAD)"
     docker buildx build \
         --progress=plain \
         --platform "${normalized_platform}" \
+        --label "org.opencontainers.image.revision=${revision}" \
         "${tag_flags[@]}" \
         "${output_flag}" \
         .
