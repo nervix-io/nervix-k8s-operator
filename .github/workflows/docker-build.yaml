@@ -156,9 +156,22 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Install nervix-cli
+      - name: Select paired Nervix server image for this task
+        id: server-image
+        env:
+          NERVIX_TASK_BRANCH: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref || '' }}
         run: |
           image="ghcr.io/nervix-io/nervix:al2023-latest"
+          if [[ "${NERVIX_TASK_BRANCH}" =~ ^CU-([0-9a-z]+)_ ]]; then
+            image="ghcr.io/nervix-io/nervix:cu-${BASH_REMATCH[1]}-al2023-amd64"
+          fi
+          echo "image=${image}" >> "${GITHUB_OUTPUT}"
+
+      - name: Install nervix-cli
+        env:
+          NERVIX_SERVER_IMAGE: ${{ steps.server-image.outputs.image }}
+        run: |
+          image="${NERVIX_SERVER_IMAGE}"
           docker pull "${image}"
           container="$(docker create "${image}")"
           trap 'docker rm -f "${container}" >/dev/null 2>&1 || true' EXIT
@@ -166,9 +179,22 @@ jobs:
           chmod +x ./nervix-cli
 
       - name: Deploy operator and verify cluster
+        env:
+          NERVIX_SERVER_IMAGE: ${{ steps.server-image.outputs.image }}
         run: |
           profile="nervix-operator-ci"
           operator_image="ghcr.io/nervix-io/nervix-k8s-operator:${{ needs.meta.outputs.timestamp }}-amd64"
+          manifest="${RUNNER_TEMP}/nervix-cluster.yaml"
+          python3 - "${manifest}" <<'PY'
+          import os
+          from pathlib import Path
+          import sys
+
+          source = Path("examples/nervix-cluster.yaml").read_text()
+          old = "ghcr.io/nervix-io/nervix:al2023-latest"
+          assert source.count(old) == 1, "the example must name one rolling server image"
+          Path(sys.argv[1]).write_text(source.replace(old, os.environ["NERVIX_SERVER_IMAGE"]))
+          PY
 
           just minikube-start "${profile}"
 
@@ -181,7 +207,7 @@ jobs:
 
           just minikube-load-operator "${profile}" "${operator_image}"
           just minikube-deploy "${profile}" "${operator_image}"
-          just minikube-create-cluster-interrupted "${profile}"
+          just minikube-create-cluster-interrupted "${profile}" "${manifest}"
           just minikube-cli-check "${profile}" ./nervix-cli
           just minikube-lifecycle-check "${profile}" ./nervix-cli
 
