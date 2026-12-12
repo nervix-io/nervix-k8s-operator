@@ -71,8 +71,8 @@ spec:
         pool: analytics
         role: data jobs
   initialClusterParameters:
-    replicaCount: 2
-  initialDefaultUserPasswordSecretRef:
+    runtimeStateReplicaCount: 2
+  initialUserPasswordSecretRef:
     name: nervix-initial-password
     key: password
   localAccess:
@@ -83,8 +83,8 @@ Create `nervix-initial-password` in the same namespace before creating the
 cluster. The example manifest includes a development Secret whose password is
 `nervix`; replace it for any non-development deployment.
 
-For a new cluster with `initialDefaultUserPasswordSecretRef`, the operator
-starts only pod 0 with `NERVIX_INIT_DEFAULT_USER_PASSWORD`. A bootstrap-only
+For a new cluster with `initialUserPasswordSecretRef`, the operator
+starts only pod 0 with `NERVIX_INITIAL_USER_PASSWORD`. A bootstrap-only
 readiness probe authenticates with that password, proving that Nervix committed
 the `default` user. The operator then commits the requested
 [cluster parameters](#cluster-parameters), restarts pod 0 without the password,
@@ -116,7 +116,7 @@ the committed tags.
 
 ## Cluster parameters
 
-A Nervix cluster commits its cluster parameters, such as `REPLICA_COUNT`, once
+A Nervix cluster commits its cluster parameters, such as `RUNTIME_STATE_REPLICA_COUNT`, once
 through Raft, and every node reads them from that record. Options that seed them
 are accepted only on the first start of a new cluster, every later start refuses
 them, and `ALTER CLUSTER SET` changes them. The operator therefore starts every
@@ -129,14 +129,14 @@ Request the parameters a new cluster starts with in
 
 ```yaml
 spec:
-  initialDefaultUserPasswordSecretRef:
+  initialUserPasswordSecretRef:
     name: nervix-initial-password
     key: password
   initialClusterParameters:
-    replicaCount: 2
+    runtimeStateReplicaCount: 2
 ```
 
-`replicaCount` is `REPLICA_COUNT`: how many nodes besides its owner hold a
+`runtimeStateReplicaCount` is `RUNTIME_STATE_REPLICA_COUNT`: how many nodes besides its owner hold a
 replica of each piece of runtime state. A parameter the request leaves out
 keeps the server's default. The shipped three-node example requests two
 replicas, so each piece of runtime state is replicated to both other nodes.
@@ -158,7 +158,7 @@ records what it committed in `status.initialClusterParameters`, and the
 | `Uncommitted` | `False` | The latest attempt left a value uncommitted, for the reason in the message. The operator tries again while the cluster initializes. |
 | `Committed` | `True` | The operator committed the request while the cluster initialized. |
 | `ChangedAfterInitialization` | `False` | The request differs from what the operator committed. The operator changes no parameter of an initialized cluster. |
-| `InitializationNotRequested` | `False` | The cluster has no `initialDefaultUserPasswordSecretRef`, so the operator does not initialize it and commits nothing. |
+| `InitializationNotRequested` | `False` | The cluster has no `initialUserPasswordSecretRef`, so the operator does not initialize it and commits nothing. |
 
 Change a running cluster's parameters with `ALTER CLUSTER SET`, for example
 through the bootstrap NodePort, and read them with `DESCRIBE CLUSTER`, which
@@ -166,7 +166,7 @@ reports the committed values and each node's running values:
 
 ```sh
 nervix-cli --server http://<node-address>:31390 \
-  --command 'ALTER CLUSTER SET REPLICA_COUNT = 1;'
+  --command 'ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 1;'
 ```
 
 The operator runs `nervix-cli` in pod 0, so its ClusterRole lets it exec into

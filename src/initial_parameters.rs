@@ -48,21 +48,21 @@ const REASON_LIMIT: usize = 1024;
 /// A cluster parameter the operator can commit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Parameter {
-    ReplicaCount,
+    RuntimeStateReplicaCount,
 }
 
 impl Parameter {
     /// The keyword `ALTER CLUSTER SET` assigns the parameter by.
     fn keyword(self) -> &'static str {
         match self {
-            Parameter::ReplicaCount => "REPLICA_COUNT",
+            Parameter::RuntimeStateReplicaCount => "RUNTIME_STATE_REPLICA_COUNT",
         }
     }
 
     /// The name `DESCRIBE CLUSTER` reports the parameter's committed value under.
     fn described_name(self) -> &'static str {
         match self {
-            Parameter::ReplicaCount => "replica-count",
+            Parameter::RuntimeStateReplicaCount => "runtime-state-replica-count",
         }
     }
 }
@@ -84,10 +84,10 @@ impl ClusterParameters {
     /// The requested values, in the order `ALTER CLUSTER SET` assigns them.
     pub fn assignments(&self) -> Vec<Assignment> {
         let mut assignments = Vec::new();
-        if let Some(replica_count) = self.replica_count {
+        if let Some(runtime_state_replica_count) = self.runtime_state_replica_count {
             assignments.push(Assignment {
-                parameter: Parameter::ReplicaCount,
-                value: replica_count.to_string(),
+                parameter: Parameter::RuntimeStateReplicaCount,
+                value: runtime_state_replica_count.to_string(),
             });
         }
         assignments
@@ -215,7 +215,7 @@ pub(crate) trait Cli {
     async fn run(&self, statement: &str) -> Result<CliOutput, CliError>;
 }
 
-/// The `nervix-cli` of the bootstrap pod, authenticated as the default user with the initial
+/// The `nervix-cli` of the bootstrap pod, authenticated as the initial user with the initial
 /// credential that pod holds while the cluster initializes.
 pub struct BootstrapPodCli {
     pods: Api<Pod>,
@@ -450,7 +450,7 @@ pub fn condition_state(
             message: format!(
                 "spec.initialClusterParameters requests {}, which the operator commits only while \
                  it initializes a new cluster, and that needs \
-                 spec.initialDefaultUserPasswordSecretRef. Change a running cluster's parameters \
+                 spec.initialUserPasswordSecretRef. Change a running cluster's parameters \
                  with ALTER CLUSTER SET",
                 listed(&assignments)
             ),
@@ -508,12 +508,12 @@ mod tests {
     const UNSEEDED_DESCRIPTION: &str = "cluster: nervix-kube\nnode-1 [voter] leader";
     const DEFAULT_DESCRIPTION: &str = "cluster: nervix-kube\n\
         node-unavailability-timeout committed=10s revision=1\n\
-        replica-count committed=0 revision=1\n\
-        node=node-1 replica-count running=0 revision=1";
+        runtime-state-replica-count committed=0 revision=1\n\
+        node=node-1 runtime-state-replica-count running=0 revision=1";
     const COMMITTED_DESCRIPTION: &str = "cluster: nervix-kube\n\
         node-unavailability-timeout committed=10s revision=2\n\
-        replica-count committed=2 revision=2\n\
-        node=node-1 replica-count running=2 revision=2";
+        runtime-state-replica-count committed=2 revision=2\n\
+        node=node-1 runtime-state-replica-count running=2 revision=2";
 
     /// A `nervix-cli` that answers each statement it runs with the next scripted answer, and
     /// records every statement.
@@ -560,9 +560,9 @@ mod tests {
         })
     }
 
-    fn replica_count(count: i32) -> ClusterParameters {
+    fn runtime_state_replica_count(count: i32) -> ClusterParameters {
         ClusterParameters {
-            replica_count: Some(count),
+            runtime_state_replica_count: Some(count),
         }
     }
 
@@ -592,14 +592,14 @@ mod tests {
             printed(COMMITTED_DESCRIPTION),
         ]);
 
-        let commitment = block_on(commit(&cli, &replica_count(2).assignments()));
+        let commitment = block_on(commit(&cli, &runtime_state_replica_count(2).assignments()));
 
         assert_eq!(commitment, Commitment::Committed);
         assert_eq!(
             cli.statements(),
             vec![
                 "DESCRIBE CLUSTER;".to_string(),
-                "ALTER CLUSTER SET REPLICA_COUNT = 2;".to_string(),
+                "ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 2;".to_string(),
                 "DESCRIBE CLUSTER;".to_string(),
             ]
         );
@@ -609,7 +609,7 @@ mod tests {
     fn a_repeated_attempt_after_the_commit_runs_no_second_statement() {
         let cli = ScriptedCli::new(vec![printed(COMMITTED_DESCRIPTION)]);
 
-        let commitment = block_on(commit(&cli, &replica_count(2).assignments()));
+        let commitment = block_on(commit(&cli, &runtime_state_replica_count(2).assignments()));
 
         assert_eq!(commitment, Commitment::Committed);
         assert_eq!(cli.statements(), vec!["DESCRIBE CLUSTER;".to_string()]);
@@ -623,7 +623,7 @@ mod tests {
             printed(COMMITTED_DESCRIPTION),
         ]);
 
-        let commitment = block_on(commit(&cli, &replica_count(2).assignments()));
+        let commitment = block_on(commit(&cli, &runtime_state_replica_count(2).assignments()));
 
         assert_eq!(commitment, Commitment::Committed);
     }
@@ -636,12 +636,12 @@ mod tests {
             printed(UNSEEDED_DESCRIPTION),
         ]);
 
-        let commitment = block_on(commit(&cli, &replica_count(2).assignments()));
+        let commitment = block_on(commit(&cli, &runtime_state_replica_count(2).assignments()));
 
         assert_eq!(
             commitment,
             Commitment::Uncommitted {
-                reason: "ALTER CLUSTER SET REPLICA_COUNT = 2; was refused: error: unexpected \
+                reason: "ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 2; was refused: error: unexpected \
                          token ALTER"
                     .to_string()
             }
@@ -656,7 +656,7 @@ mod tests {
             stderr: "Error: authentication failed".to_string(),
         })]);
 
-        let commitment = block_on(commit(&cli, &replica_count(2).assignments()));
+        let commitment = block_on(commit(&cli, &runtime_state_replica_count(2).assignments()));
 
         assert_eq!(
             commitment,
@@ -673,7 +673,7 @@ mod tests {
     fn a_failed_exec_reports_its_error() {
         let cli = ScriptedCli::new(vec![timed_out()]);
 
-        let commitment = block_on(commit(&cli, &replica_count(2).assignments()));
+        let commitment = block_on(commit(&cli, &runtime_state_replica_count(2).assignments()));
 
         assert_eq!(
             commitment,
@@ -693,17 +693,17 @@ mod tests {
             committed,
             CommittedParameters(BTreeMap::from([
                 ("node-unavailability-timeout".to_string(), "10s".to_string()),
-                ("replica-count".to_string(), "2".to_string()),
+                ("runtime-state-replica-count".to_string(), "2".to_string()),
             ]))
         );
         assert!(
             committed
-                .uncommitted(&replica_count(2).assignments())
+                .uncommitted(&runtime_state_replica_count(2).assignments())
                 .is_empty()
         );
         assert_eq!(
-            committed.uncommitted(&replica_count(1).assignments()),
-            replica_count(1).assignments()
+            committed.uncommitted(&runtime_state_replica_count(1).assignments()),
+            runtime_state_replica_count(1).assignments()
         );
     }
 
@@ -717,7 +717,7 @@ mod tests {
             assert_eq!(
                 condition_state(
                     &ClusterParameters::default(),
-                    Some(&replica_count(2)),
+                    Some(&runtime_state_replica_count(2)),
                     phase,
                     None
                 ),
@@ -729,7 +729,7 @@ mod tests {
     #[test]
     fn an_initializing_cluster_reports_its_request_pending_or_uncommitted() {
         let pending = condition_state(
-            &replica_count(2),
+            &runtime_state_replica_count(2),
             None,
             Some(NervixClusterInitializationPhase::Initializing),
             None,
@@ -739,10 +739,12 @@ mod tests {
         assert_eq!(pending.reason, "Pending");
 
         let uncommitted = condition_state(
-            &replica_count(2),
+            &runtime_state_replica_count(2),
             None,
             Some(NervixClusterInitializationPhase::Initializing),
-            Some("ALTER CLUSTER SET REPLICA_COUNT = 2; was refused: error: no leader"),
+            Some(
+                "ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 2; was refused: error: no leader",
+            ),
         )
         .expect("a request is reported");
         assert!(!uncommitted.committed);
@@ -757,8 +759,8 @@ mod tests {
             NervixClusterInitializationPhase::Initialized,
         ] {
             let state = condition_state(
-                &replica_count(2),
-                Some(&replica_count(2)),
+                &runtime_state_replica_count(2),
+                Some(&runtime_state_replica_count(2)),
                 Some(phase),
                 None,
             )
@@ -769,8 +771,9 @@ mod tests {
                 ConditionState {
                     committed: true,
                     reason: "Committed",
-                    message: "REPLICA_COUNT = 2 committed while the cluster initialized"
-                        .to_string(),
+                    message:
+                        "RUNTIME_STATE_REPLICA_COUNT = 2 committed while the cluster initialized"
+                            .to_string(),
                 }
             );
         }
@@ -779,8 +782,8 @@ mod tests {
     #[test]
     fn a_request_changed_after_initialization_is_refused_with_the_committed_values() {
         let state = condition_state(
-            &replica_count(1),
-            Some(&replica_count(2)),
+            &runtime_state_replica_count(1),
+            Some(&runtime_state_replica_count(2)),
             Some(NervixClusterInitializationPhase::Initialized),
             None,
         )
@@ -788,12 +791,20 @@ mod tests {
 
         assert!(!state.committed);
         assert_eq!(state.reason, "ChangedAfterInitialization");
-        assert!(state.message.contains("requests REPLICA_COUNT = 1"));
-        assert!(state.message.contains("committed REPLICA_COUNT = 2"));
+        assert!(
+            state
+                .message
+                .contains("requests RUNTIME_STATE_REPLICA_COUNT = 1")
+        );
+        assert!(
+            state
+                .message
+                .contains("committed RUNTIME_STATE_REPLICA_COUNT = 2")
+        );
         assert!(state.message.contains("ALTER CLUSTER SET"));
 
         let added_later = condition_state(
-            &replica_count(1),
+            &runtime_state_replica_count(1),
             None,
             Some(NervixClusterInitializationPhase::Initialized),
             None,
@@ -805,16 +816,12 @@ mod tests {
 
     #[test]
     fn a_request_without_initialization_is_refused() {
-        let state =
-            condition_state(&replica_count(2), None, None, None).expect("a request is reported");
+        let state = condition_state(&runtime_state_replica_count(2), None, None, None)
+            .expect("a request is reported");
 
         assert!(!state.committed);
         assert_eq!(state.reason, "InitializationNotRequested");
-        assert!(
-            state
-                .message
-                .contains("initialDefaultUserPasswordSecretRef")
-        );
+        assert!(state.message.contains("initialUserPasswordSecretRef"));
     }
 
     #[test]
@@ -824,7 +831,7 @@ mod tests {
         let pending = conditions(
             &[],
             condition_state(
-                &replica_count(2),
+                &runtime_state_replica_count(2),
                 None,
                 Some(NervixClusterInitializationPhase::Initializing),
                 None,
@@ -837,7 +844,7 @@ mod tests {
         let uncommitted = conditions(
             &pending,
             condition_state(
-                &replica_count(2),
+                &runtime_state_replica_count(2),
                 None,
                 Some(NervixClusterInitializationPhase::Initializing),
                 Some("refused"),
@@ -851,8 +858,8 @@ mod tests {
         let committed = conditions(
             &uncommitted,
             condition_state(
-                &replica_count(2),
-                Some(&replica_count(2)),
+                &runtime_state_replica_count(2),
+                Some(&runtime_state_replica_count(2)),
                 Some(NervixClusterInitializationPhase::RemovingCredentials),
                 None,
             ),

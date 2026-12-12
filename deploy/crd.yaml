@@ -38,21 +38,23 @@ spec:
                 default: {}
                 description: |-
                   Cluster parameters the operator commits once, with `ALTER CLUSTER SET`, while it
-                  initializes a new cluster, which needs `initialDefaultUserPasswordSecretRef`.
+                  initializes a new cluster, which needs `initialUserPasswordSecretRef`.
                   Nodes never receive cluster parameters as startup options: every start uses the cluster's
                   committed parameters, and only `ALTER CLUSTER SET` changes them afterwards.
                 properties:
-                  replicaCount:
+                  runtimeStateReplicaCount:
                     description: |-
-                      `REPLICA_COUNT`: how many nodes besides its owner hold a replica of each piece of
+                      `RUNTIME_STATE_REPLICA_COUNT`: how many nodes besides its owner hold a replica of each piece of
                       runtime state.
                     format: int32
                     minimum: 0.0
                     nullable: true
                     type: integer
                 type: object
-              initialDefaultUserPasswordSecretRef:
-                description: Secret key used only while initializing the default user on a new cluster.
+              initialUserPasswordSecretRef:
+                description: |-
+                  Secret key holding the initial user's password, used only while the operator initializes a
+                  new cluster.
                 nullable: true
                 properties:
                   key:
@@ -200,9 +202,9 @@ spec:
                   it was asked for none. Absent when the operator did not initialize the cluster.
                 nullable: true
                 properties:
-                  replicaCount:
+                  runtimeStateReplicaCount:
                     description: |-
-                      `REPLICA_COUNT`: how many nodes besides its owner hold a replica of each piece of
+                      `RUNTIME_STATE_REPLICA_COUNT`: how many nodes besides its owner hold a replica of each piece of
                       runtime state.
                     format: int32
                     minimum: 0.0

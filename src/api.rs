@@ -33,11 +33,12 @@ pub struct NervixClusterSpec {
     #[serde(default)]
     #[schemars(extend("x-kubernetes-list-type" = "map", "x-kubernetes-list-map-keys" = ["name"]))]
     pub nodes: Vec<NodeSpec>,
-    /// Secret key used only while initializing the default user on a new cluster.
+    /// Secret key holding the initial user's password, used only while the operator initializes a
+    /// new cluster.
     #[serde(default)]
-    pub initial_default_user_password_secret_ref: Option<SecretKeyRef>,
+    pub initial_user_password_secret_ref: Option<SecretKeyRef>,
     /// Cluster parameters the operator commits once, with `ALTER CLUSTER SET`, while it
-    /// initializes a new cluster, which needs `initialDefaultUserPasswordSecretRef`.
+    /// initializes a new cluster, which needs `initialUserPasswordSecretRef`.
     /// Nodes never receive cluster parameters as startup options: every start uses the cluster's
     /// committed parameters, and only `ALTER CLUSTER SET` changes them afterwards.
     #[serde(default)]
@@ -75,11 +76,11 @@ pub struct SecretKeyRef {
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClusterParameters {
-    /// `REPLICA_COUNT`: how many nodes besides its owner hold a replica of each piece of
+    /// `RUNTIME_STATE_REPLICA_COUNT`: how many nodes besides its owner hold a replica of each piece of
     /// runtime state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 0))]
-    pub replica_count: Option<i32>,
+    pub runtime_state_replica_count: Option<i32>,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]

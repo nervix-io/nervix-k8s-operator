@@ -13,7 +13,7 @@
 #       has created the cluster: it stops the operator, recreates pod 0 on its persistent volume
 #       and starts the operator again, which resumes the initialization.
 #   minikube-lifecycle.sh restarts PROFILE CLI PASSWORD
-#       Checks the initialized cluster with CLI, as the default user with PASSWORD, across restarts
+#       Checks the initialized cluster with CLI, as the initial user with PASSWORD, across restarts
 #       of pod 0 and pod 2, the recreation of pod 1 on its persistent volume, a rolling restart, a
 #       changed parameter request and a scale-up by one node.
 
@@ -192,11 +192,11 @@ nodes_run_committed_parameters() {
 # Whether the cluster committed every value the NervixCluster requests.
 requested_parameters_committed() {
     local replica_count
-    replica_count="$(cluster_field .spec.initialClusterParameters.replicaCount)"
+    replica_count="$(cluster_field .spec.initialClusterParameters.runtimeStateReplicaCount)"
     if [[ -z "${replica_count}" ]]; then
         return 0
     fi
-    committed_parameters | grep -Eq "^replica-count committed=${replica_count} revision=[0-9]+$"
+    committed_parameters | grep -Eq "^runtime-state-replica-count committed=${replica_count} revision=[0-9]+$"
 }
 
 # Waits for the cluster to serve with every node, and checks that it kept the committed
@@ -264,7 +264,7 @@ roll_stateful_set() {
 
 change_request() {
     local requested
-    requested="$(cluster_field .spec.initialClusterParameters.replicaCount)"
+    requested="$(cluster_field .spec.initialClusterParameters.runtimeStateReplicaCount)"
     local changed=$((${requested:-0} + 1))
     local generation
     generation="$(stateful_set_field .metadata.generation)"
@@ -273,23 +273,23 @@ change_request() {
     local before
     before="$(pod_identities)"
     kc -n "${namespace}" patch "nervixcluster/${cluster}" --type=merge \
-        -p "{\"spec\":{\"initialClusterParameters\":{\"replicaCount\":${changed}}}}"
-    wait_for "the operator refuses replicaCount ${changed} after the initialization" 120 \
+        -p "{\"spec\":{\"initialClusterParameters\":{\"runtimeStateReplicaCount\":${changed}}}}"
+    wait_for "the operator refuses runtimeStateReplicaCount ${changed} after the initialization" 120 \
         condition_is False ChangedAfterInitialization
     [[ "$(stateful_set_field .metadata.generation)" == "${generation}" ]] \
         || fail "the changed request changed the StatefulSet"
     [[ "$(stateful_set_field .status.updateRevision)" == "${revision}" ]] \
         || fail "the changed request rolled the StatefulSet"
     [[ "$(pod_identities)" == "${before}" ]] || fail "the changed request restarted a pod"
-    expect_committed_parameters_kept "request replicaCount ${changed} after the initialization"
+    expect_committed_parameters_kept "request runtimeStateReplicaCount ${changed} after the initialization"
 
     if [[ -z "${requested}" ]]; then
         kc -n "${namespace}" patch "nervixcluster/${cluster}" --type=merge \
-            -p '{"spec":{"initialClusterParameters":{"replicaCount":null}}}'
+            -p '{"spec":{"initialClusterParameters":{"runtimeStateReplicaCount":null}}}'
         wait_for "the restored request reports no condition" 120 condition_absent
     else
         kc -n "${namespace}" patch "nervixcluster/${cluster}" --type=merge \
-            -p "{\"spec\":{\"initialClusterParameters\":{\"replicaCount\":${requested}}}}"
+            -p "{\"spec\":{\"initialClusterParameters\":{\"runtimeStateReplicaCount\":${requested}}}}"
         wait_for "the restored request is reported committed" 120 condition_is True Committed
     fi
 }
@@ -358,7 +358,7 @@ restarts() {
     address="$(minikube -p "${profile}" ip)"
     wait_for "a leader and $(replicas) voters" 180 cluster_ready
     wait_for "the cluster commits the requested parameters" 120 requested_parameters_committed
-    if [[ -n "$(cluster_field .spec.initialClusterParameters.replicaCount)" ]]; then
+    if [[ -n "$(cluster_field .spec.initialClusterParameters.runtimeStateReplicaCount)" ]]; then
         wait_for "the request is reported committed" 120 condition_is True Committed
     fi
     wait_for "every node runs the committed parameters" 120 nodes_run_committed_parameters

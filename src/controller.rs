@@ -418,10 +418,7 @@ fn initialization_phase(cluster: &NervixCluster) -> Option<NervixClusterInitiali
             Some(NervixClusterInitializationPhase::Initialized)
         }
         Some(NervixClusterInitializationPhase::Initializing) | None
-            if cluster
-                .spec
-                .initial_default_user_password_secret_ref
-                .is_some() =>
+            if cluster.spec.initial_user_password_secret_ref.is_some() =>
         {
             Some(NervixClusterInitializationPhase::Initializing)
         }
@@ -582,7 +579,7 @@ mod tests {
             StatefulSetMode::Running
         );
 
-        cluster.spec.initial_default_user_password_secret_ref = Some(SecretKeyRef {
+        cluster.spec.initial_user_password_secret_ref = Some(SecretKeyRef {
             name: "nervix-initial-password".to_string(),
             key: "password".to_string(),
         });
@@ -650,7 +647,7 @@ mod tests {
                 image: "ghcr.io/nervix-io/nervix:test".to_string(),
                 replicas: 3,
                 cluster_id: None,
-                initial_default_user_password_secret_ref: None,
+                initial_user_password_secret_ref: None,
                 initial_cluster_parameters: Default::default(),
                 node_tags: Default::default(),
                 nodes: Vec::new(),
