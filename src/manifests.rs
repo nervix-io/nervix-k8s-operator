@@ -476,8 +476,8 @@ exec /usr/local/bin/nervix-server \
   --client-session-grpc-server-http-listen-addr 0.0.0.0:47391 \
   --client-session-grpc-server-transport-mode http \
   --client-session-grpc-server-http-advertise-addr {grpc_advertise} \
-  --http-listen-addr 0.0.0.0:8080 \
-  --https-listen-addr 0.0.0.0:8443 \
+  --endpoint-http-listen-addr 0.0.0.0:{HTTP_PORT} \
+  --endpoint-https-listen-addr 0.0.0.0:{HTTPS_PORT} \
   --observability-listen-addr 0.0.0.0:9090 \
   --web-console-listen-addr 0.0.0.0:47420 \
   --web-console-advertise-addr {web_console_advertise} \
@@ -779,6 +779,27 @@ mod tests {
                 value_of("--client-session-grpc-server-http-advertise-addr"),
                 format!("127.0.0.1:{}", 31391 + ordinal),
             );
+        }
+    }
+
+    #[test]
+    fn rendered_pods_bind_the_named_endpoint_listeners_to_their_container_ports() {
+        let set = stateful_set(&cluster(), StatefulSetMode::Running);
+        let pod = set.spec.unwrap().template.spec.unwrap();
+        let container = &pod.containers[0];
+
+        for ordinal in 0..3 {
+            let arguments = startup_arguments(container, ordinal);
+            for (name, port) in [
+                ("--endpoint-http-listen-addr", HTTP_PORT),
+                ("--endpoint-https-listen-addr", HTTPS_PORT),
+            ] {
+                let position = arguments
+                    .iter()
+                    .position(|argument| argument == name)
+                    .unwrap_or_else(|| panic!("the rendered command omits {name}"));
+                assert_eq!(arguments[position + 1], format!("0.0.0.0:{port}"));
+            }
         }
     }
 
