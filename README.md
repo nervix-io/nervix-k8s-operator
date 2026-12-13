@@ -81,7 +81,10 @@ spec:
 
 Create `nervix-initial-password` in the same namespace before creating the
 cluster. The example manifest includes a development Secret whose password is
-`nervix`; replace it for any non-development deployment.
+`nervix-development-password`; replace it for any non-development deployment.
+Nervix accepts a password of at least 15 characters and at most 128 bytes, and a
+bootstrap node given any other refuses to start; see
+[The Password Profile](https://docs.nervix.io/snapshot/cryptography.html#the-password-profile).
 
 For a new cluster with `initialUserPasswordSecretRef`, the operator
 starts only pod 0 with `NERVIX_INITIAL_USER_PASSWORD`. A bootstrap-only

@@ -104,7 +104,7 @@ minikube-create-cluster profile="nervix-operator-test" manifest="examples/nervix
     kubectl --context "{{ profile }}" -n nervix rollout status statefulset/nervix --timeout=300s
     kubectl --context "{{ profile }}" -n nervix get nervixcluster nervix -o wide
 
-minikube-cli-check profile="nervix-operator-test" cli_bin="nervix-cli" password="nervix":
+minikube-cli-check profile="nervix-operator-test" cli_bin="nervix-cli" password="nervix-development-password":
     #!/usr/bin/env bash
     set -euo pipefail
     server="http://$(minikube -p "{{ profile }}" ip):31390"
@@ -124,7 +124,7 @@ minikube-create-cluster-interrupted profile="nervix-operator-test" manifest="exa
 
 # Restart, recreate, roll and scale the initialized cluster's pods, and change its requested
 # parameters, checking that every pod starts and the cluster keeps its committed parameters.
-minikube-lifecycle-check profile="nervix-operator-test" cli_bin="nervix-cli" password="nervix":
+minikube-lifecycle-check profile="nervix-operator-test" cli_bin="nervix-cli" password="nervix-development-password":
     scripts/minikube-lifecycle.sh restarts "{{ profile }}" "{{ cli_bin }}" "{{ password }}"
 
 minikube-test profile="nervix-operator-test" tag=image_tag cli_bin="nervix-cli":
