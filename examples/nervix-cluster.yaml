@@ -10,7 +10,7 @@ metadata:
   namespace: nervix
 type: Opaque
 stringData:
-  password: nervix
+  password: nervix-development-password
 ---
 apiVersion: nervix.io/v1alpha1
 kind: NervixCluster
