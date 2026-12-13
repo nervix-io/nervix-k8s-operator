@@ -27,7 +27,7 @@ namespace:
 
 ```yaml
 spec:
-  initialDefaultUserPasswordSecretRef:
+  initialUserPasswordSecretRef:
     name: nervix-initial-password
     key: password
 ```

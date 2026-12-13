@@ -33,9 +33,9 @@ pub(crate) const CONTAINER_NAME: &str = APP_NAME;
 const NERVIX_CLI: &str = "/usr/local/bin/nervix-cli";
 /// The session endpoint of the node in the same pod.
 const LOCAL_SESSION_ENDPOINT: &str = "http://127.0.0.1:47391";
-/// Holds the default user's initial password, only in the bootstrap pod and only while the
-/// cluster initializes.
-const INITIAL_PASSWORD_ENV: &str = "NERVIX_INIT_DEFAULT_USER_PASSWORD";
+/// Holds the initial user's password, only in the bootstrap pod and only while the cluster
+/// initializes.
+const INITIAL_PASSWORD_ENV: &str = "NERVIX_INITIAL_USER_PASSWORD";
 const COMMON_NODE_TAGS_ENV: &str = "NERVIX_OPERATOR_COMMON_NODE_TAGS";
 const GRPC_PORT: i32 = 47391;
 const INTERCONNECT_PORT: i32 = 47395;
@@ -325,7 +325,7 @@ fn container(cluster: &NervixCluster, mode: StatefulSetMode, tags: &NodeTagArgum
         },
     ];
     if mode == StatefulSetMode::Initializing
-        && let Some(secret_ref) = &spec.initial_default_user_password_secret_ref
+        && let Some(secret_ref) = &spec.initial_user_password_secret_ref
     {
         env.push(secret_env(INITIAL_PASSWORD_ENV, secret_ref));
     }
@@ -488,7 +488,7 @@ exec /usr/local/bin/nervix-server \
   --interconnect-tls-ca {tls_directory}/{ca_file} \
   --interconnect-tls-cert "{tls_directory}/${{node_id}}{certificate_suffix}" \
   --interconnect-tls-key "{tls_directory}/${{node_id}}{private_key_suffix}" \
-  --db-path /var/lib/nervix/db \
+  --node-data-directory /var/lib/nervix/db \
   --shutdown-timeout {SHUTDOWN_TIMEOUT_SECONDS}s \
   ${{bootstrap_args}}{tag_arguments}
 "#
@@ -616,7 +616,7 @@ fn initial_password_probe() -> Probe {
 }
 
 /// Runs `statement` once with the pod's `nervix-cli` against the node in the same pod,
-/// authenticated as the default user with the initial password that the bootstrap pod holds while
+/// authenticated as the initial user with the initial password that the bootstrap pod holds while
 /// the cluster initializes. The statement is the shell's first argument, never part of the script.
 pub(crate) fn initial_credential_cli_command(statement: &str) -> Vec<String> {
     vec![
@@ -873,18 +873,24 @@ mod tests {
     #[test]
     fn startup_script_seeds_no_cluster_parameter() {
         let mut cluster = cluster();
-        cluster.spec.initial_cluster_parameters.replica_count = Some(2);
+        cluster
+            .spec
+            .initial_cluster_parameters
+            .runtime_state_replica_count = Some(2);
 
         let script = startup_script(&cluster, "");
 
-        assert!(!script.contains("--replica-count"));
-        assert!(!script.contains("REPLICA_COUNT"));
+        assert!(!script.contains("--runtime-state-replica-count"));
+        assert!(!script.contains("RUNTIME_STATE_REPLICA_COUNT"));
     }
 
     #[test]
     fn pods_start_the_same_whatever_the_requested_parameters_and_the_scale() {
         let mut requested = cluster();
-        requested.spec.initial_cluster_parameters.replica_count = Some(2);
+        requested
+            .spec
+            .initial_cluster_parameters
+            .runtime_state_replica_count = Some(2);
         let mut scaled = cluster();
         scaled.spec.replicas = 5;
 
@@ -907,18 +913,19 @@ mod tests {
 
     #[test]
     fn the_initial_credential_command_passes_its_statement_as_an_argument() {
-        let command = initial_credential_cli_command("ALTER CLUSTER SET REPLICA_COUNT = 2;");
+        let command =
+            initial_credential_cli_command("ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 2;");
 
         assert_eq!(
             command,
             vec![
                 "/bin/sh".to_string(),
                 "-ec".to_string(),
-                "NERVIX_PASSWORD=\"${NERVIX_INIT_DEFAULT_USER_PASSWORD}\" exec \
+                "NERVIX_PASSWORD=\"${NERVIX_INITIAL_USER_PASSWORD}\" exec \
                  /usr/local/bin/nervix-cli --server http://127.0.0.1:47391 --command \"$1\""
                     .to_string(),
                 "nervix-cli".to_string(),
-                "ALTER CLUSTER SET REPLICA_COUNT = 2;".to_string(),
+                "ALTER CLUSTER SET RUNTIME_STATE_REPLICA_COUNT = 2;".to_string(),
             ]
         );
     }
@@ -1052,7 +1059,7 @@ mod tests {
             .as_ref()
             .and_then(|env| {
                 env.iter()
-                    .find(|env| env.name == "NERVIX_INIT_DEFAULT_USER_PASSWORD")
+                    .find(|env| env.name == "NERVIX_INITIAL_USER_PASSWORD")
             })
             .expect("initial password environment variable exists");
         let secret_ref = password_env
@@ -1072,7 +1079,7 @@ mod tests {
             .join(" ");
         assert!(probe_command.contains("/usr/local/bin/nervix-cli"));
         assert!(probe_command.contains("SHOW CLUSTER STATUS;"));
-        assert!(probe_command.contains("NERVIX_PASSWORD=\"${NERVIX_INIT_DEFAULT_USER_PASSWORD}\""));
+        assert!(probe_command.contains("NERVIX_PASSWORD=\"${NERVIX_INITIAL_USER_PASSWORD}\""));
     }
 
     #[test]
@@ -1128,7 +1135,7 @@ mod tests {
                 image: "ghcr.io/nervix-io/nervix:test".to_string(),
                 replicas: 3,
                 cluster_id: Some("nervix-kube".to_string()),
-                initial_default_user_password_secret_ref: Some(SecretKeyRef {
+                initial_user_password_secret_ref: Some(SecretKeyRef {
                     name: "nervix-initial-password".to_string(),
                     key: "password".to_string(),
                 }),
@@ -1171,7 +1178,7 @@ mod tests {
         let container = &template.spec.as_ref().expect("pod spec exists").containers[0];
         assert!(container.env.as_ref().is_none_or(|env| {
             env.iter()
-                .all(|env| env.name != "NERVIX_INIT_DEFAULT_USER_PASSWORD")
+                .all(|env| env.name != "NERVIX_INITIAL_USER_PASSWORD")
         }));
     }
 }

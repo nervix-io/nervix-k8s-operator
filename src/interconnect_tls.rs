@@ -690,7 +690,7 @@ mod tests {
                 image: "ghcr.io/nervix-io/nervix:test".to_string(),
                 replicas,
                 cluster_id: cluster_id.map(str::to_string),
-                initial_default_user_password_secret_ref: None,
+                initial_user_password_secret_ref: None,
                 initial_cluster_parameters: Default::default(),
                 node_tags: Default::default(),
                 nodes: Vec::new(),

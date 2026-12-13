@@ -30,8 +30,8 @@ spec:
         pool: analytics
         role: data jobs
   initialClusterParameters:
-    replicaCount: 2
-  initialDefaultUserPasswordSecretRef:
+    runtimeStateReplicaCount: 2
+  initialUserPasswordSecretRef:
     name: nervix-initial-password
     key: password
   storage: 20Gi
