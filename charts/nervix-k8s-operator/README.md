@@ -52,6 +52,11 @@ The updated CRD accepts `spec.nodeTags` for tags shared by every node and
 `spec.nodes` for each named node's overrides. See the
 [node tags example](../../README.md#node-tags).
 
+To change the time a node has to exit after a vital service fails, use a Nervix
+image that supports fatal shutdown and set `spec.fatalShutdownTimeoutSeconds`
+in the `NervixCluster` resource. An omitted field uses the server's 30-second
+default. See the [shutdown sizing example](../../README.md#stopping-a-node).
+
 The chart's RBAC lets the operator get, create and patch Secrets, which hold
 each cluster's interconnect CA and its nodes' interconnect certificates, and
 exec into pods, which it does to commit a new cluster's initial parameters

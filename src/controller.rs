@@ -653,6 +653,7 @@ mod tests {
                 nodes: Vec::new(),
                 storage: "20Gi".to_string(),
                 log_filter: None,
+                fatal_shutdown_timeout_seconds: None,
                 local_access: None,
                 resources: Default::default(),
             },
