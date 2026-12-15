@@ -37,7 +37,7 @@ spec:
   storage: 20Gi
   logFilter: info,nervix=info
   # Override the server's 30-second fatal shutdown deadline on every node.
-  # fatalShutdownTimeoutSeconds: 45
+  fatalShutdownTimeoutSeconds: 45
   localAccess:
     enabled: true
     bootstrapGrpcNodePort: 31390

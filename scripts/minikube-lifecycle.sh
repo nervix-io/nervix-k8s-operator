@@ -127,6 +127,19 @@ replicas() {
     cluster_field .spec.replicas
 }
 
+pods_use_requested_fatal_shutdown_timeout() {
+    local seconds nodes ordinal timeout
+    seconds="$(cluster_field .spec.fatalShutdownTimeoutSeconds)" || return 1
+    nodes="$(replicas)" || return 1
+    [[ "${nodes}" =~ ^[1-9][0-9]*$ ]] || return 1
+    for ((ordinal = 0; ordinal < nodes; ordinal++)); do
+        timeout="$(pod_field "${cluster}-${ordinal}" \
+            '.spec.containers[?(@.name=="nervix")].env[?(@.name=="NERVIX_SHUTDOWN_FATAL_TIMEOUT")].value')" \
+            || return 1
+        [[ "${timeout}" == "${seconds:+${seconds}s}" ]] || return 1
+    done
+}
+
 # Every pod's UID, restart count and persistent volume claim UID, one pod a line.
 pod_identities() {
     local ordinal
@@ -357,6 +370,7 @@ initialize_interrupted() {
 restarts() {
     address="$(minikube -p "${profile}" ip)"
     wait_for "a leader and $(replicas) voters" 180 cluster_ready
+    wait_for "each node receives the requested fatal shutdown timeout" 120 pods_use_requested_fatal_shutdown_timeout
     wait_for "the cluster commits the requested parameters" 120 requested_parameters_committed
     if [[ -n "$(cluster_field .spec.initialClusterParameters.runtimeStateReplicaCount)" ]]; then
         wait_for "the request is reported committed" 120 condition_is True Committed
@@ -372,6 +386,7 @@ restarts() {
     roll_stateful_set
     change_request
     scale_up
+    wait_for "the scaled cluster keeps the fatal shutdown timeout" 120 pods_use_requested_fatal_shutdown_timeout
 }
 
 command="${1:-}"
