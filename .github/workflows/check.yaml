@@ -9,8 +9,10 @@ on:
 permissions:
   contents: read
 
+# After a merge, the merged pull request's event resolves `github.ref` to the base branch; keying a
+# pull request's runs by its number keeps them from cancelling the main branch's run.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
   cancel-in-progress: true
 
 jobs:

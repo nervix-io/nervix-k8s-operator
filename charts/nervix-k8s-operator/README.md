@@ -17,6 +17,8 @@ helm upgrade --install nervix-k8s-operator \
 The chart currently defaults the operator image tag to `latest`. The smoke-test
 `NervixCluster` uses `ghcr.io/nervix-io/nervix:al2023-latest`, which is the
 current rolling Nervix image tag while the project has no stable image releases.
+Nervix's Docker Build moves the two tags together, and only to a pair it
+deployed together.
 
 With local access enabled, the shared entry service exposes gRPC on NodePort
 `31390` and the web console on NodePort `31420`. Per-node NodePorts are used as
