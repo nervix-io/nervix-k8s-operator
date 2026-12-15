@@ -11,9 +11,13 @@ permissions:
   contents: read
   packages: write
 
+# A pull request's runs share one group, and a newer push cancels the older run. Every other run is
+# a group of its own and is never cancelled: each main revision publishes the image Nervix deploys
+# for it. After a merge, the merged pull request's event resolves `github.ref` to the base branch,
+# so a group keyed by `github.ref` let that run cancel the main build.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   meta:
@@ -71,7 +75,6 @@ jobs:
         run: |
           image_repo="ghcr.io/nervix-io/nervix-k8s-operator"
           tag="${image_repo}:${{ needs.meta.outputs.timestamp }}-${{ matrix.arch }}"
-          latest_tag="${image_repo}:latest-${{ matrix.arch }}"
           push_image="true"
           if [[ "${{ github.event_name }}" == "pull_request" \
             && "${{ github.event.pull_request.head.repo.full_name }}" != "${{ github.repository }}" ]]; then
@@ -82,8 +85,6 @@ jobs:
             if [[ "${PR_HEAD_REF}" =~ ^CU-([0-9a-z]+)_ ]]; then
               tags+=("${image_repo}:cu-${BASH_REMATCH[1]}-${{ matrix.arch }}")
             fi
-          elif [[ "${push_image}" == "true" ]]; then
-            tags+=("${latest_tag}")
           fi
           tag_args=()
           for image_tag in "${tags[@]}"; do
@@ -94,6 +95,10 @@ jobs:
             "${{ matrix.platform }}" \
             "${push_image}"
 
+  # Publishes this revision's multi-architecture image and never a rolling name. Nervix's Docker
+  # Build deploys `main-<revision>` with a server image and, once both architectures pass, moves
+  # `latest` and the server's `al2023-latest` together to that pair. A revision's image is published
+  # once, so the digest Nervix verified never changes under the same name.
   publish:
     name: publish-manifest
     needs: [meta, build]
@@ -115,9 +120,16 @@ jobs:
         run: |
           base="ghcr.io/nervix-io/nervix-k8s-operator"
           ts="${{ needs.meta.outputs.timestamp }}"
+          tags=(-t "${base}:${ts}")
+          if [[ "${GITHUB_REF}" == "refs/heads/main" ]]; then
+            if docker buildx imagetools inspect "${base}:main-${GITHUB_SHA}" >/dev/null 2>&1; then
+              echo "${base}:main-${GITHUB_SHA} is already published; it keeps its digest"
+            else
+              tags+=(-t "${base}:main-${GITHUB_SHA}")
+            fi
+          fi
           docker buildx imagetools create \
-            -t "${base}:${ts}" \
-            -t "${base}:latest" \
+            "${tags[@]}" \
             "${base}:${ts}-amd64" \
             "${base}:${ts}-arm64"
 

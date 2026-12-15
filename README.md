@@ -43,8 +43,14 @@ helm upgrade --install nervix-k8s-operator ./charts/nervix-k8s-operator \
 ```
 
 The default operator image is `ghcr.io/nervix-io/nervix-k8s-operator:latest`.
-For minikube smoke tests, `just minikube-test` pulls that image and loads it
-into the cluster before installing the chart.
+Nervix's Docker Build moves it together with the server's `al2023-latest`, and
+only to a pair it deployed together on amd64 and arm64
+([Deployment Qualification](https://github.com/nervix-io/nervix/blob/main/docs/src/installation-kubernetes.md#deployment-qualification)).
+This repository's Docker Build never moves `latest`. It publishes
+`main-<revision>` once for every main revision, and `cu-<task>-<architecture>`
+for a task branch, which a Nervix pull request with a branch of the same name
+deploys. For minikube smoke tests, `just minikube-test` pulls the default
+image and loads it into the cluster before installing the chart.
 
 With local access enabled, the shared entry service exposes gRPC on NodePort
 `31390` and the web console on NodePort `31420`. Per-node NodePorts are used as
