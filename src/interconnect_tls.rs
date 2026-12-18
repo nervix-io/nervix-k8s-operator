@@ -6,7 +6,8 @@
 //! operator generates one CA per NervixCluster and keeps it in a Secret that only the operator
 //! reads. It issues every node its certificate into a second Secret, which the pods mount, and
 //! issues it again once it no longer names its node, was signed by another CA or nears its
-//! expiry. A node reloads changed credentials without a restart.
+//! expiry. A node reads its credentials as it starts and again only on SIGHUP, which the operator
+//! sends a running node once the renewed files reached its pod; see `credential_reload`.
 
 use std::{collections::BTreeMap, string::FromUtf8Error};
 
@@ -83,6 +84,10 @@ pub enum CredentialsError {
     AuthorityKeyMismatch { secret: String },
     #[error("failed to generate interconnect credentials: {0}")]
     Generation(#[source] rcgen::Error),
+    #[error("the interconnect credentials Secret {secret} has no {file}")]
+    MissingNodeFile { secret: String, file: String },
+    #[error("the {file} of the interconnect credentials Secret {secret} is not a PEM certificate")]
+    InvalidNodeCertificate { secret: String, file: String },
 }
 
 pub fn authority_secret_name(cluster: &NervixCluster) -> String {
@@ -91,6 +96,65 @@ pub fn authority_secret_name(cluster: &NervixCluster) -> String {
 
 pub fn credentials_secret_name(cluster: &NervixCluster) -> String {
     format!("{}-interconnect-tls", cluster.name_any())
+}
+
+/// One public file of the credentials Secret, where a node's pod reads it, and what it holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectedFile {
+    pub path: String,
+    pub contents: Vec<u8>,
+}
+
+/// The public part of the credentials that the credentials Secret gives one node: the files its
+/// pod reads besides its private key, and the certificate its interconnect listener presents. The
+/// operator never reads a private key back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodePublicCredentials {
+    /// The CA certificate every node trusts and the node's certificate, as the Secret holds them.
+    pub files: Vec<ProjectedFile>,
+    /// The DER encoding of the node's certificate, the first in its file.
+    pub certificate_der: Vec<u8>,
+}
+
+impl NodePublicCredentials {
+    /// The public credentials `secret`, a credentials Secret, gives the node with `ordinal`.
+    pub fn from_secret(secret: &Secret, ordinal: i32) -> Result<Self, CredentialsError> {
+        let certificate_file = certificate_file(&manifests::node_id(ordinal));
+        let authority = projected_file(secret, CA_FILE)?;
+        let certificate = projected_file(secret, &certificate_file)?;
+        let certificate_der = match parse_x509_pem(&certificate.contents) {
+            Ok((_, pem)) => pem.contents,
+            Err(_) => {
+                return Err(CredentialsError::InvalidNodeCertificate {
+                    secret: secret.name_any(),
+                    file: certificate_file,
+                });
+            }
+        };
+        Ok(Self {
+            files: vec![authority, certificate],
+            certificate_der,
+        })
+    }
+}
+
+/// The file of the credentials Secret that holds the certificate of the node `node_id`.
+fn certificate_file(node_id: &str) -> String {
+    format!("{node_id}{CERTIFICATE_SUFFIX}")
+}
+
+/// What `secret` holds under `file`, at the path the pods read it from.
+fn projected_file(secret: &Secret, file: &str) -> Result<ProjectedFile, CredentialsError> {
+    let Some(contents) = secret.data.as_ref().and_then(|data| data.get(file)) else {
+        return Err(CredentialsError::MissingNodeFile {
+            secret: secret.name_any(),
+            file: file.to_string(),
+        });
+    };
+    Ok(ProjectedFile {
+        path: format!("{MOUNT_PATH}/{file}"),
+        contents: contents.0.clone(),
+    })
 }
 
 /// The CA that signs the interconnect certificates of one NervixCluster.
@@ -296,7 +360,7 @@ impl NodeIdentity {
     }
 
     fn certificate_file(&self) -> String {
-        format!("{}{CERTIFICATE_SUFFIX}", self.node_id)
+        certificate_file(&self.node_id)
     }
 
     fn private_key_file(&self) -> String {
@@ -649,6 +713,51 @@ mod tests {
             .not_after
             .timestamp();
         assert!(not_after > (now + NODE_VALIDITY - Duration::days(1)).unix_timestamp());
+    }
+
+    #[test]
+    fn a_nodes_public_credentials_are_its_public_files_and_its_certificate() {
+        let now = OffsetDateTime::now_utc();
+        let authority = ClusterAuthority::generate(now).expect("a CA is generated");
+        let secret = authority
+            .credentials_secret(&cluster(None, 3), NAMESPACE, None, now)
+            .expect("credentials are issued");
+        let data = secret.data.as_ref().expect("data");
+
+        let public =
+            NodePublicCredentials::from_secret(&secret, 1).expect("node-2 is in the Secret");
+
+        assert_eq!(
+            public.files,
+            vec![
+                ProjectedFile {
+                    path: "/etc/nervix/interconnect/ca.pem".to_string(),
+                    contents: data["ca.pem"].0.clone(),
+                },
+                ProjectedFile {
+                    path: "/etc/nervix/interconnect/node-2.crt".to_string(),
+                    contents: data["node-2.crt"].0.clone(),
+                },
+            ]
+        );
+        assert_eq!(public.certificate_der, pem_contents(&data["node-2.crt"]));
+    }
+
+    #[test]
+    fn a_node_the_secret_has_no_credentials_for_is_refused() {
+        let now = OffsetDateTime::now_utc();
+        let authority = ClusterAuthority::generate(now).expect("a CA is generated");
+        let secret = authority
+            .credentials_secret(&cluster(None, 1), NAMESPACE, None, now)
+            .expect("credentials are issued");
+
+        let refused = NodePublicCredentials::from_secret(&secret, 1)
+            .expect_err("the Secret holds no node-2 credentials");
+
+        assert!(matches!(
+            refused,
+            CredentialsError::MissingNodeFile { ref file, .. } if file == "node-2.crt"
+        ));
     }
 
     #[test]

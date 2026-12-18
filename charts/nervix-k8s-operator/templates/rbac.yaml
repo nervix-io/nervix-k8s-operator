@@ -21,8 +21,15 @@ rules:
   - apiGroups: ["apps"]
     resources: ["statefulsets"]
     verbs: ["get", "list", "watch", "create", "patch", "update", "delete"]
+  # Finds the pod that runs each node, to check after a certificate renewal that the node presents
+  # its renewed certificate.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
   # Commits the initial cluster parameters with the bootstrap pod's nervix-cli while a cluster
-  # initializes. A WebSocket exec is authorized as get, or as create where Kubernetes requires it.
+  # initializes, and finishes a certificate renewal: reads a node's projected public certificate
+  # files and its process's signal mask, and sends its Nervix process SIGHUP. A WebSocket exec is
+  # authorized as get, or as create where Kubernetes requires it.
   - apiGroups: [""]
     resources: ["pods/exec"]
     verbs: ["get", "create"]

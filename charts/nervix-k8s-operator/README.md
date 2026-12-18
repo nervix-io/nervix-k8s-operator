@@ -52,9 +52,14 @@ kubectl apply -f ./nervix-k8s-operator/charts/nervix-k8s-operator/crds/nervixclu
 
 The updated CRD accepts `spec.nodeTags` for tags shared by every node and
 `spec.nodes` for each named node's overrides. See the
-[node tags example](../../README.md#node-tags).
+[node tags example](../../README.md#node-tags). It also keeps
+`status.credentialReloads`, the signals the operator sent to finish a
+[certificate renewal](../../README.md#managed-renewal).
 
 The chart's RBAC lets the operator get, create and patch Secrets, which hold
-each cluster's interconnect CA and its nodes' interconnect certificates, and
-exec into pods, which it does to commit a new cluster's initial parameters
-through the bootstrap pod's `nervix-cli`.
+each cluster's interconnect CA and its nodes' interconnect certificates, get and
+list pods, and exec into them. It execs into pods to commit a new cluster's
+initial parameters through the bootstrap pod's `nervix-cli` and to finish each
+certificate renewal, reading a node's projected public certificate files and the
+signals its process catches and sending it `SIGHUP`. The operator also connects
+to each node's interconnect port, 47395, to read the certificate it presents.

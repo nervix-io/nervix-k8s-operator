@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
 use kube::CustomResource;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -142,6 +142,11 @@ pub struct NervixClusterStatus {
     pub nodes: Vec<NervixNodeStatus>,
     #[serde(default)]
     pub conditions: Vec<Condition>,
+    /// The running nodes the operator signalled to load renewed interconnect credentials that they
+    /// did not present yet, at most one record per node. A record lasts until the node presents the
+    /// certificate it names, its pod is replaced or a newer certificate replaces it.
+    #[serde(default)]
+    pub credential_reloads: Vec<CredentialReload>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
@@ -150,6 +155,26 @@ pub enum NervixClusterInitializationPhase {
     Initializing,
     RemovingCredentials,
     Initialized,
+}
+
+/// A SIGHUP the operator sent the Nervix process of one pod, so that the node loads the
+/// interconnect credentials the operator wrote for it.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CredentialReload {
+    /// The Nervix node, such as node-1.
+    pub node: String,
+    /// The UID of the pod the operator signalled.
+    pub pod_uid: String,
+    /// The SHA-256 fingerprint of the certificate the node should present: the lowercase hex
+    /// SHA-256 digest of its DER encoding.
+    pub certificate_sha256: String,
+    /// When the operator last signalled the pod for this certificate.
+    pub signaled_at: Time,
+    /// How many times the operator signalled the pod for this certificate. More than one means
+    /// that the node did not present it after an earlier signal.
+    #[schemars(range(min = 1))]
+    pub signals: i32,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]

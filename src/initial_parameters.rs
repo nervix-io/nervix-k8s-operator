@@ -21,15 +21,14 @@ use std::{collections::BTreeMap, fmt, time::Duration};
 
 use k8s_openapi::{
     api::core::v1::Pod,
-    apimachinery::pkg::apis::meta::v1::{Condition, Status, Time},
+    apimachinery::pkg::apis::meta::v1::{Condition, Time},
 };
-use kube::{Api, api::AttachParams};
-use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use kube::Api;
 
 use crate::{
     api::{ClusterParameters, NervixClusterInitializationPhase},
     manifests,
+    pod_exec::{ExecError, NodeContainer},
 };
 
 /// The condition reporting whether the requested initial cluster parameters are committed.
@@ -40,8 +39,8 @@ pub const CONDITION_TYPE: &str = "InitialClusterParametersCommitted";
 const DESCRIBE_CLUSTER: &str = "DESCRIBE CLUSTER;";
 /// How long one run of `nervix-cli` in the bootstrap pod may take, its connection included.
 const CLI_TIMEOUT: Duration = Duration::from_secs(120);
-/// How many bytes of each output stream of one run the operator keeps.
-const OUTPUT_LIMIT: u64 = 64 * 1024;
+/// The program the bootstrap pod's statements run with, as errors name it.
+const CLI_PROGRAM: &str = "nervix-cli";
 /// How many characters of a reason the condition's message repeats.
 const REASON_LIMIT: usize = 1024;
 
@@ -189,123 +188,38 @@ impl CliOutput {
     }
 }
 
-#[derive(Debug, Error)]
-pub enum CliError {
-    #[error("could not run nervix-cli in pod {pod}: {source}")]
-    Exec {
-        pod: String,
-        #[source]
-        source: Box<kube::Error>,
-    },
-    #[error("the exec of nervix-cli in pod {pod} attached no {stream}")]
-    MissingStream { pod: String, stream: &'static str },
-    #[error("could not read the {stream} of nervix-cli in pod {pod}: {source}")]
-    Output {
-        pod: String,
-        stream: &'static str,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error("nervix-cli in pod {pod} did not finish within {timeout:?}")]
-    TimedOut { pod: String, timeout: Duration },
-}
-
 /// Runs one Plexus statement through `nervix-cli` against the bootstrap node.
 pub(crate) trait Cli {
-    async fn run(&self, statement: &str) -> Result<CliOutput, CliError>;
+    async fn run(&self, statement: &str) -> Result<CliOutput, ExecError>;
 }
 
 /// The `nervix-cli` of the bootstrap pod, authenticated as the initial user with the initial
 /// credential that pod holds while the cluster initializes.
 pub struct BootstrapPodCli {
-    pods: Api<Pod>,
-    pod: String,
+    container: NodeContainer,
 }
 
 impl BootstrapPodCli {
     pub fn new(pods: Api<Pod>, pod: String) -> Self {
-        Self { pods, pod }
-    }
-
-    async fn exec(&self, statement: &str) -> Result<CliOutput, CliError> {
-        let parameters = AttachParams::default()
-            .container(manifests::CONTAINER_NAME)
-            .stdin(false)
-            .stdout(true)
-            .stderr(true);
-        let command = manifests::initial_credential_cli_command(statement);
-        let mut process = self
-            .pods
-            .exec(&self.pod, command, &parameters)
-            .await
-            .map_err(|source| CliError::Exec {
-                pod: self.pod.clone(),
-                source: Box::new(source),
-            })?;
-        let stdout = process.stdout().ok_or_else(|| CliError::MissingStream {
-            pod: self.pod.clone(),
-            stream: "stdout",
-        })?;
-        let stderr = process.stderr().ok_or_else(|| CliError::MissingStream {
-            pod: self.pod.clone(),
-            stream: "stderr",
-        })?;
-        let status = process
-            .take_status()
-            .ok_or_else(|| CliError::MissingStream {
-                pod: self.pod.clone(),
-                stream: "exit status",
-            })?;
-        // The streams are drained while the process runs, so a full pipe never holds it up.
-        let (stdout, stderr, status) =
-            tokio::join!(read_bounded(stdout), read_bounded(stderr), status);
-        let stdout = stdout.map_err(|source| CliError::Output {
-            pod: self.pod.clone(),
-            stream: "stdout",
-            source,
-        })?;
-        let stderr = stderr.map_err(|source| CliError::Output {
-            pod: self.pod.clone(),
-            stream: "stderr",
-            source,
-        })?;
-        Ok(CliOutput {
-            succeeded: exited_successfully(status.as_ref()),
-            stdout,
-            stderr,
-        })
-    }
-}
-
-impl Cli for BootstrapPodCli {
-    async fn run(&self, statement: &str) -> Result<CliOutput, CliError> {
-        match tokio::time::timeout(CLI_TIMEOUT, self.exec(statement)).await {
-            Ok(output) => output,
-            Err(_elapsed) => Err(CliError::TimedOut {
-                pod: self.pod.clone(),
-                timeout: CLI_TIMEOUT,
-            }),
+        Self {
+            container: NodeContainer::new(pods, pod),
         }
     }
 }
 
-/// Reads a stream to its end and keeps its first `OUTPUT_LIMIT` bytes.
-async fn read_bounded(mut stream: impl AsyncRead + Unpin) -> std::io::Result<String> {
-    let mut kept = Vec::new();
-    (&mut stream)
-        .take(OUTPUT_LIMIT)
-        .read_to_end(&mut kept)
-        .await?;
-    tokio::io::copy(&mut stream, &mut tokio::io::sink()).await?;
-    Ok(String::from_utf8_lossy(&kept).into_owned())
-}
-
-/// Whether the exec's final status reports a zero exit status.
-fn exited_successfully(status: Option<&Status>) -> bool {
-    let Some(status) = status else {
-        return false;
-    };
-    status.status.as_deref() == Some("Success")
+impl Cli for BootstrapPodCli {
+    async fn run(&self, statement: &str) -> Result<CliOutput, ExecError> {
+        let command = manifests::initial_credential_cli_command(statement);
+        let output = self
+            .container
+            .run(CLI_PROGRAM, command, CLI_TIMEOUT)
+            .await?;
+        Ok(CliOutput {
+            succeeded: output.succeeded,
+            stdout: output.stdout.text(),
+            stderr: output.stderr.text(),
+        })
+    }
 }
 
 /// Whether the requested initial parameters are committed.
@@ -518,12 +432,12 @@ mod tests {
     /// A `nervix-cli` that answers each statement it runs with the next scripted answer, and
     /// records every statement.
     struct ScriptedCli {
-        answers: RefCell<VecDeque<Result<CliOutput, CliError>>>,
+        answers: RefCell<VecDeque<Result<CliOutput, ExecError>>>,
         statements: RefCell<Vec<String>>,
     }
 
     impl ScriptedCli {
-        fn new(answers: Vec<Result<CliOutput, CliError>>) -> Self {
+        fn new(answers: Vec<Result<CliOutput, ExecError>>) -> Self {
             Self {
                 answers: RefCell::new(answers.into()),
                 statements: RefCell::new(Vec::new()),
@@ -536,7 +450,7 @@ mod tests {
     }
 
     impl Cli for ScriptedCli {
-        async fn run(&self, statement: &str) -> Result<CliOutput, CliError> {
+        async fn run(&self, statement: &str) -> Result<CliOutput, ExecError> {
             self.statements.borrow_mut().push(statement.to_string());
             self.answers
                 .borrow_mut()
@@ -545,7 +459,7 @@ mod tests {
         }
     }
 
-    fn printed(stdout: &str) -> Result<CliOutput, CliError> {
+    fn printed(stdout: &str) -> Result<CliOutput, ExecError> {
         Ok(CliOutput {
             succeeded: true,
             stdout: stdout.to_string(),
@@ -553,8 +467,9 @@ mod tests {
         })
     }
 
-    fn timed_out() -> Result<CliOutput, CliError> {
-        Err(CliError::TimedOut {
+    fn timed_out() -> Result<CliOutput, ExecError> {
+        Err(ExecError::TimedOut {
+            program: CLI_PROGRAM,
             pod: "nervix-0".to_string(),
             timeout: CLI_TIMEOUT,
         })
