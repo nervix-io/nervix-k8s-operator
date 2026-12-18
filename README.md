@@ -10,7 +10,8 @@ cluster. Each custom resource owns one Nervix application cluster and reconciles
 - optional bootstrap and per-node NodePort services for gRPC and web console local access
 - one-time, Secret-backed initialization of the `default` user
 - one-time commitment of the cluster parameters a new cluster requests
-- the cluster's interconnect CA and a certificate for every node, in two Secrets
+- the cluster's interconnect CA and a certificate for every node, in two Secrets, and the
+  renewal of each running node's certificate without a restart
 - a StatefulSet with one PVC per Nervix node
 - status with desired/ready replica counts and per-node advertised addresses
 
@@ -227,8 +228,65 @@ ClusterRole therefore lets it get, create and patch Secrets.
 
 A node certificate is valid for a year. The operator issues it again 30 days
 before it expires, or as soon as it no longer names its node or was signed by
-another CA, and nodes reload changed credentials without a restart. The CA is
-valid for ten years. Deleting `<name>-interconnect-ca` makes the operator
-generate a new CA and issue every node a new certificate. Until every node has
-reloaded its credentials, nodes that trust different CAs refuse each other's
-connections.
+another CA. The CA is valid for ten years. Deleting `<name>-interconnect-ca`
+makes the operator generate a new CA and issue every node a new certificate.
+Until every node has loaded its new credentials, nodes that trust different CAs
+refuse each other's connections.
+
+### Managed renewal
+
+A node reads its credentials as it starts and again only when its Nervix
+process receives `SIGHUP`; it watches no file. So the operator finishes every
+renewal itself, pod by pod, without a restart. On every reconciliation it
+checks each running node:
+
+1. It connects to the node's interconnect port, 47395, on the pod's IP and reads
+   the certificate the node presents, ending the TLS handshake as soon as the
+   node has presented it, so it needs no credentials of its own. A node that
+   presents the certificate the operator wrote for it is current, and the
+   operator never signals it.
+2. Otherwise it reads `ca.pem` and the node's `node-<n>.crt` in the pod and
+   compares them with what it wrote. The kubelet projects a changed Secret into
+   each pod on its own schedule, so until the renewed files have reached the pod
+   the operator does not signal it and checks again every 10 seconds. It never
+   reads a private key.
+3. It reads which signals the pod's process 1, the Nervix server, catches. A
+   server image without a `SIGHUP` handler is an earlier image, which reads its
+   interconnect files on its own, so the operator does not signal it.
+4. It records the signal in `status.credentialReloads`, with the pod's UID and
+   the SHA-256 fingerprint of the certificate, and then sends the process
+   `SIGHUP` with `kill -HUP 1`. A record survives an operator restart, and a
+   repeated reconciliation finds it, so the operator signals a pod for a
+   certificate at most once a minute.
+
+A later reconciliation reads the certificate the node presents again. A node
+that still presents another certificate a minute after its signal refused or
+missed the reload: a node keeps every file it had when any file it reads is
+invalid, and its log names the input it refused. The operator reports the node
+and signals it again, at most once a minute, so the node adopts its certificate
+once that input is corrected. A record applies only to the pod and the
+certificate it names: a pod that is replaced reads the renewed files as it
+starts, and a newer certificate starts a new renewal.
+
+The `InterconnectCredentialsCurrent` condition reports on the running nodes,
+and its message names each node that waits:
+
+| Reason | Status | Meaning |
+| --- | --- | --- |
+| `Current` | `True` | Every running node presents the certificate the operator wrote for it. |
+| `AwaitingProjection` | `False` | The renewed files have not reached a node's pod yet. |
+| `AwaitingAdoption` | `False` | A node does not present its certificate yet: it was signalled, runs an image that reloads on its own, is starting, or could not be checked. |
+| `NotAdopted` | `False` | A node still presented another certificate a minute after `SIGHUP`. |
+| `Unverified` | `Unknown` | The operator could not list the cluster's pods, for example because its ClusterRole predates the pods rule, so it checked no node. |
+
+The operator must reach each pod's interconnect port, so a NetworkPolicy that
+isolates the Nervix pods must admit it on port 47395. Its ClusterRole lets it
+get and list pods and exec into them. Apply the current CRD when you upgrade the
+operator: a CRD without `status.credentialReloads` drops the records, and the
+operator then logs a warning and cannot keep a node that does not adopt its
+certificate from being signalled more than once a minute.
+
+Upgrade the operator before you move a cluster to a server image that reads
+its credentials only on `SIGHUP`. An earlier operator never signals a node, so
+such a node would keep presenting its previous certificate until its pod
+restarts. This operator finishes renewals on both kinds of image.
