@@ -14,8 +14,8 @@
 #       and starts the operator again, which resumes the initialization.
 #   minikube-lifecycle.sh restarts PROFILE CLI PASSWORD
 #       Checks the initialized cluster with CLI, as the initial user with PASSWORD, across restarts
-#       of pod 0 and pod 2, the recreation of pod 1 on its persistent volume, a rolling restart, a
-#       changed parameter request and a scale-up by one node.
+#       of pod 0 and pod 2, the recreation of pod 1 on its persistent volume, a rollout to change
+#       the fatal shutdown timeout, a changed parameter request and a scale-up by one node.
 
 set -euo pipefail
 
@@ -125,6 +125,19 @@ claim_uid() {
 
 replicas() {
     cluster_field .spec.replicas
+}
+
+pods_use_requested_fatal_shutdown_timeout() {
+    local seconds nodes ordinal timeout
+    seconds="$(cluster_field .spec.fatalShutdownTimeoutSeconds)" || return 1
+    nodes="$(replicas)" || return 1
+    [[ "${nodes}" =~ ^[1-9][0-9]*$ ]] || return 1
+    for ((ordinal = 0; ordinal < nodes; ordinal++)); do
+        timeout="$(pod_field "${cluster}-${ordinal}" \
+            '.spec.containers[?(@.name=="nervix")].env[?(@.name=="NERVIX_SHUTDOWN_FATAL_TIMEOUT")].value')" \
+            || return 1
+        [[ "${timeout}" == "${seconds:+${seconds}s}" ]] || return 1
+    done
 }
 
 # Every pod's UID, restart count and persistent volume claim UID, one pod a line.
@@ -244,10 +257,31 @@ recreate_pod() {
     expect_committed_parameters_kept "recreate ${pod} on its persistent volume"
 }
 
-roll_stateful_set() {
-    local before
+stateful_set_has_new_revision() {
+    local revision
+    revision="$(stateful_set_field .status.updateRevision)" || return 1
+    [[ -n "${revision}" && "${revision}" != "$1" ]]
+}
+
+nodes_report_fatal_shutdown_timeout() {
+    local description
+    description="$(answered 'DESCRIBE CLUSTER;')" || return 1
+    [[ "$(grep -Fc " shutdown-fatal-timeout=$1s " <<<"${description}")" == "$(replicas)" ]]
+}
+
+roll_fatal_shutdown_timeout() {
+    local seconds revision before
+    seconds="$(cluster_field .spec.fatalShutdownTimeoutSeconds)"
+    revision="$(stateful_set_field .status.updateRevision)"
     before="$(pod_identities)"
-    kc -n "${namespace}" rollout restart "statefulset/${cluster}"
+    local changed=45
+    if [[ "${seconds}" == "${changed}" ]]; then
+        changed=55
+    fi
+    kc -n "${namespace}" patch "nervixcluster/${cluster}" --type=merge \
+        -p "{\"spec\":{\"fatalShutdownTimeoutSeconds\":${changed}}}"
+    wait_for "the operator starts a rollout for the ${changed}s fatal shutdown timeout" 120 \
+        stateful_set_has_new_revision "${revision}"
     kc -n "${namespace}" rollout status "statefulset/${cluster}" --timeout=600s
     local after
     after="$(pod_identities)"
@@ -259,7 +293,10 @@ roll_stateful_set() {
         grep -Eq "^${pod} [^ ]+ [0-9]+ ${claim}$" <<<"${after}" \
             || fail "the rollout recreated ${pod} without its persistent volume claim"
     done <<<"${before}"
-    expect_committed_parameters_kept "roll every pod of the StatefulSet"
+    expect_committed_parameters_kept "roll every pod of the StatefulSet to a ${changed}s fatal shutdown timeout"
+    wait_for "each restarted node receives the new fatal shutdown timeout" 120 pods_use_requested_fatal_shutdown_timeout
+    wait_for "each restarted node reports the new fatal shutdown timeout" 120 \
+        nodes_report_fatal_shutdown_timeout "${changed}"
 }
 
 change_request() {
@@ -357,6 +394,7 @@ initialize_interrupted() {
 restarts() {
     address="$(minikube -p "${profile}" ip)"
     wait_for "a leader and $(replicas) voters" 180 cluster_ready
+    wait_for "each node receives the requested fatal shutdown timeout" 120 pods_use_requested_fatal_shutdown_timeout
     wait_for "the cluster commits the requested parameters" 120 requested_parameters_committed
     if [[ -n "$(cluster_field .spec.initialClusterParameters.runtimeStateReplicaCount)" ]]; then
         wait_for "the request is reported committed" 120 condition_is True Committed
@@ -369,9 +407,10 @@ restarts() {
     restart_container "${cluster}-0"
     restart_container "${cluster}-2"
     recreate_pod "${cluster}-1"
-    roll_stateful_set
+    roll_fatal_shutdown_timeout
     change_request
     scale_up
+    wait_for "the scaled cluster keeps the fatal shutdown timeout" 120 pods_use_requested_fatal_shutdown_timeout
 }
 
 command="${1:-}"
