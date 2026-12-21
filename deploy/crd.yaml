@@ -204,6 +204,47 @@ spec:
                   - type
                   type: object
                 type: array
+              credentialReloads:
+                default: []
+                description: |-
+                  The running nodes the operator signalled to load renewed interconnect credentials that they
+                  did not present yet, at most one record per node. A record lasts until the node presents the
+                  certificate it names, its pod is replaced or a newer certificate replaces it.
+                items:
+                  description: |-
+                    A SIGHUP the operator sent the Nervix process of one pod, so that the node loads the
+                    interconnect credentials the operator wrote for it.
+                  properties:
+                    certificateSha256:
+                      description: |-
+                        The SHA-256 fingerprint of the certificate the node should present: the lowercase hex
+                        SHA-256 digest of its DER encoding.
+                      type: string
+                    node:
+                      description: The Nervix node, such as node-1.
+                      type: string
+                    podUid:
+                      description: The UID of the pod the operator signalled.
+                      type: string
+                    signaledAt:
+                      description: When the operator last signalled the pod for this certificate.
+                      format: date-time
+                      type: string
+                    signals:
+                      description: |-
+                        How many times the operator signalled the pod for this certificate. More than one means
+                        that the node did not present it after an earlier signal.
+                      format: int32
+                      minimum: 1.0
+                      type: integer
+                  required:
+                  - certificateSha256
+                  - node
+                  - podUid
+                  - signaledAt
+                  - signals
+                  type: object
+                type: array
               initialClusterParameters:
                 description: |-
                   The cluster parameters the operator committed while it initialized the cluster, empty when

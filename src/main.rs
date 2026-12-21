@@ -1,9 +1,11 @@
 mod api;
 mod controller;
+mod credential_reload;
 mod initial_parameters;
 mod interconnect_tls;
 mod manifests;
 mod node_tags;
+mod pod_exec;
 
 use clap::{Parser, Subcommand};
 use kube::{Client, CustomResourceExt};

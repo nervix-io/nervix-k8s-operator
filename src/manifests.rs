@@ -20,8 +20,8 @@ use kube::{Resource, ResourceExt};
 
 use crate::{
     api::{
-        ClusterParameters, LocalAccessSpec, NervixCluster, NervixClusterInitializationPhase,
-        NervixClusterStatus, NervixNodeStatus, SecretKeyRef,
+        ClusterParameters, CredentialReload, LocalAccessSpec, NervixCluster,
+        NervixClusterInitializationPhase, NervixClusterStatus, NervixNodeStatus, SecretKeyRef,
     },
     interconnect_tls,
     node_tags::NodeTagArguments,
@@ -39,7 +39,9 @@ const INITIAL_PASSWORD_ENV: &str = "NERVIX_INITIAL_USER_PASSWORD";
 const COMMON_NODE_TAGS_ENV: &str = "NERVIX_OPERATOR_COMMON_NODE_TAGS";
 const FATAL_SHUTDOWN_TIMEOUT_ENV: &str = "NERVIX_SHUTDOWN_FATAL_TIMEOUT";
 const GRPC_PORT: i32 = 47391;
-const INTERCONNECT_PORT: i32 = 47395;
+/// The port every node's interconnect listener binds, which the operator also connects to when it
+/// reads the certificate a node presents.
+pub(crate) const INTERCONNECT_PORT: u16 = 47395;
 const HTTP_PORT: i32 = 8080;
 const HTTPS_PORT: i32 = 8443;
 const OBSERVABILITY_PORT: i32 = 9090;
@@ -84,7 +86,7 @@ pub fn headless_service(cluster: &NervixCluster) -> Service {
             selector: Some(selector_labels(cluster)),
             ports: Some(vec![
                 service_port("grpc", GRPC_PORT),
-                service_port("interconnect", INTERCONNECT_PORT),
+                service_port("interconnect", i32::from(INTERCONNECT_PORT)),
                 service_port("http", HTTP_PORT),
                 service_port("https", HTTPS_PORT),
                 service_port("web-console", WEB_CONSOLE_PORT),
@@ -108,7 +110,7 @@ pub fn cluster_service(cluster: &NervixCluster) -> Service {
             selector: Some(selector_labels(cluster)),
             ports: Some(vec![
                 service_port("grpc", GRPC_PORT),
-                service_port("interconnect", INTERCONNECT_PORT),
+                service_port("interconnect", i32::from(INTERCONNECT_PORT)),
                 service_port("http", HTTP_PORT),
                 service_port("https", HTTPS_PORT),
                 service_port("web-console", WEB_CONSOLE_PORT),
@@ -267,6 +269,7 @@ pub fn status(
     initialization_phase: Option<NervixClusterInitializationPhase>,
     initial_cluster_parameters: Option<ClusterParameters>,
     conditions: Vec<Condition>,
+    credential_reloads: Vec<CredentialReload>,
 ) -> NervixClusterStatus {
     let namespace = cluster.namespace().unwrap_or_else(|| "default".to_string());
     let replicas = cluster.spec.normalized_replicas();
@@ -281,6 +284,7 @@ pub fn status(
             .map(|ordinal| node_status(&namespace, cluster, ordinal))
             .collect(),
         conditions,
+        credential_reloads,
     }
 }
 
@@ -358,7 +362,7 @@ fn container(cluster: &NervixCluster, mode: StatefulSetMode, tags: &NodeTagArgum
         env: Some(env),
         ports: Some(vec![
             container_port("grpc", GRPC_PORT, "TCP"),
-            container_port("interconnect", INTERCONNECT_PORT, "TCP"),
+            container_port("interconnect", i32::from(INTERCONNECT_PORT), "TCP"),
             container_port("http", HTTP_PORT, "TCP"),
             container_port("https", HTTPS_PORT, "TCP"),
             container_port("web-console", WEB_CONSOLE_PORT, "TCP"),
@@ -532,6 +536,15 @@ fn selector_labels(cluster: &NervixCluster) -> BTreeMap<String, String> {
     labels
 }
 
+/// The label selector that lists the pods of `cluster`'s StatefulSet.
+pub(crate) fn pod_selector(cluster: &NervixCluster) -> String {
+    let labels = selector_labels(cluster)
+        .into_iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect::<Vec<_>>();
+    labels.join(",")
+}
+
 pub(crate) fn component_labels(
     cluster: &NervixCluster,
     component: &str,
@@ -701,6 +714,33 @@ mod tests {
     fn stateful_set(cluster: &NervixCluster, mode: StatefulSetMode) -> StatefulSet {
         let tags = NodeTagArguments::from_spec(&cluster.spec).expect("the test tags are valid");
         super::stateful_set(cluster, mode, &tags)
+    }
+
+    #[test]
+    fn the_pod_selector_selects_the_stateful_set_pods() {
+        let cluster = cluster();
+        let stateful_set = stateful_set(&cluster, StatefulSetMode::Running);
+        let pod_labels = stateful_set
+            .spec
+            .unwrap()
+            .template
+            .metadata
+            .unwrap()
+            .labels
+            .unwrap();
+
+        let selector = pod_selector(&cluster);
+
+        assert_eq!(
+            selector,
+            "app.kubernetes.io/instance=nervix,app.kubernetes.io/name=nervix"
+        );
+        for requirement in selector.split(',') {
+            let (key, value) = requirement
+                .split_once('=')
+                .expect("each requirement is key=value");
+            assert_eq!(pod_labels.get(key).map(String::as_str), Some(value));
+        }
     }
 
     #[test]
@@ -1176,6 +1216,7 @@ mod tests {
             3,
             Some(NervixClusterInitializationPhase::Initialized),
             None,
+            Vec::new(),
             Vec::new(),
         );
 

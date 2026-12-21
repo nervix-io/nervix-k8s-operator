@@ -20,7 +20,8 @@ use time::OffsetDateTime;
 use tracing::{error, info, instrument, warn};
 
 use crate::{
-    api::{ClusterParameters, NervixCluster, NervixClusterInitializationPhase},
+    api::{ClusterParameters, CredentialReload, NervixCluster, NervixClusterInitializationPhase},
+    credential_reload::{self, CredentialsReport, NodeContainers, TlsListenerProbe},
     initial_parameters::{self, BootstrapPodCli, Commitment},
     interconnect_tls::{self, ClusterAuthority, CredentialsError},
     manifests::{self, StatefulSetMode},
@@ -30,6 +31,8 @@ use crate::{
 /// How soon the operator tries again to commit the initial cluster parameters after an attempt
 /// left them uncommitted.
 const UNCOMMITTED_PARAMETERS_RETRY: Duration = Duration::from_secs(10);
+/// How soon the operator reconciles a cluster again when nothing waits.
+const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 const NODE_TAGS_CONDITION: &str = "NodeTagsValid";
 
 #[derive(Clone)]
@@ -163,13 +166,15 @@ async fn reconcile(cluster: Arc<NervixCluster>, context: Arc<Context>) -> Result
         .and_then(|status| status.ready_replicas)
         .unwrap_or_default();
 
+    let renewals = finish_renewals(&clusters, &cluster, &pods, &credentials).await?;
+
     if stateful_set_rollout_complete(&observed_stateful_set, desired_stateful_set_replicas) {
         match initialization_phase {
             Some(NervixClusterInitializationPhase::Initializing) => {
                 // The bootstrap pod is ready, so it accepted the initial credential, which it holds
                 // until the credential is removed: commit the requested parameters before that.
                 let requested = &cluster.spec.initial_cluster_parameters;
-                let cli = BootstrapPodCli::new(pods, manifests::pod_name(&cluster, 0));
+                let cli = BootstrapPodCli::new(pods.clone(), manifests::pod_name(&cluster, 0));
                 let commitment = initial_parameters::commit(&cli, &requested.assignments()).await;
                 if let Commitment::Uncommitted { reason } = commitment {
                     warn!(%reason, "the initial cluster parameters are not committed yet");
@@ -182,6 +187,7 @@ async fn reconcile(cluster: Arc<NervixCluster>, context: Arc<Context>) -> Result
                             committed_parameters,
                             uncommitted_reason: Some(&reason),
                         },
+                        &renewals,
                     )
                     .await?;
                     return Ok(Action::requeue(UNCOMMITTED_PARAMETERS_RETRY));
@@ -195,6 +201,7 @@ async fn reconcile(cluster: Arc<NervixCluster>, context: Arc<Context>) -> Result
                         committed_parameters: Some(requested.clone()),
                         uncommitted_reason: None,
                     },
+                    &renewals,
                 )
                 .await?;
                 apply_stateful_set(
@@ -215,6 +222,7 @@ async fn reconcile(cluster: Arc<NervixCluster>, context: Arc<Context>) -> Result
                         committed_parameters,
                         uncommitted_reason: None,
                     },
+                    &renewals,
                 )
                 .await?;
                 apply_stateful_set(
@@ -238,10 +246,14 @@ async fn reconcile(cluster: Arc<NervixCluster>, context: Arc<Context>) -> Result
             committed_parameters,
             uncommitted_reason: None,
         },
+        &renewals,
     )
     .await?;
 
-    Ok(Action::requeue(Duration::from_secs(30)))
+    if renewals.pending() {
+        return Ok(Action::requeue(credential_reload::PENDING_REQUEUE));
+    }
+    Ok(Action::requeue(RECONCILE_INTERVAL))
 }
 
 /// What a status update reports about the cluster's initialization.
@@ -283,6 +295,77 @@ async fn cluster_authority(
     }
 }
 
+/// Brings every running node of `cluster` onto the credentials in `credentials_secret`, the
+/// credentials Secret this reconcile applied; see `credential_reload`. Records every signal in the
+/// cluster's status before it sends it.
+async fn finish_renewals(
+    clusters: &Api<NervixCluster>,
+    cluster: &NervixCluster,
+    pods: &Api<Pod>,
+    credentials_secret: &Secret,
+) -> Result<CredentialsReport, Error> {
+    let name = cluster.name_any();
+    // The stored status rather than the cached one, so that a reconcile that follows another before
+    // its status reached the cache still finds that reconcile's signals.
+    let latest = clusters.get_status(&name).await?;
+    let recorded = match latest.status {
+        Some(status) => status.credential_reloads,
+        None => Vec::new(),
+    };
+    let selector = ListParams::default().labels(&manifests::pod_selector(cluster));
+    let listed = match pods.list(&selector).await {
+        Ok(listed) => listed,
+        Err(error) => {
+            // Checking the nodes never holds up the rest of the reconcile.
+            warn!(
+                %error,
+                "could not list the cluster's pods, so the operator cannot check that its nodes \
+                 present their interconnect certificates"
+            );
+            return Ok(CredentialsReport::unverified(recorded));
+        }
+    };
+    let targets = credential_reload::targets(cluster, credentials_secret, &listed.items)?;
+    let shell = NodeContainers::new(pods.clone());
+    let plan = credential_reload::plan(
+        &shell,
+        &TlsListenerProbe::new(),
+        &targets,
+        &recorded,
+        Timestamp::now(),
+    )
+    .await;
+    if plan.signals() && !record_credential_reloads(clusters, &name, &plan.records()).await? {
+        warn!(
+            "the NervixCluster CRD does not keep status.credentialReloads, so the operator \
+             cannot keep from signalling a node that does not adopt its credentials more than \
+             once a minute; apply the current CRD"
+        );
+    }
+    Ok(plan.signal(&shell).await)
+}
+
+/// Stores `records` as the credential reloads in the status of the NervixCluster `name`, and says
+/// whether the stored status keeps them: a CRD from before they existed drops them.
+async fn record_credential_reloads(
+    clusters: &Api<NervixCluster>,
+    name: &str,
+    records: &[CredentialReload],
+) -> Result<bool, Error> {
+    let stored = clusters
+        .patch_status(
+            name,
+            &PatchParams::default(),
+            &Patch::Merge(json!({ "status": { "credentialReloads": records } })),
+        )
+        .await?;
+    let stored = match stored.status {
+        Some(status) => status.credential_reloads,
+        None => Vec::new(),
+    };
+    Ok(json!(stored) == json!(records))
+}
+
 async fn apply_service(
     services: &Api<Service>,
     apply: &PatchParams,
@@ -309,11 +392,14 @@ async fn apply_stateful_set(
     Ok(())
 }
 
+/// Writes the whole status. A merge patch replaces each list it names, so every condition and
+/// record the status keeps is part of it.
 async fn patch_status(
     clusters: &Api<NervixCluster>,
     cluster: &NervixCluster,
     ready_replicas: i32,
     initialization: Initialization<'_>,
+    renewals: &CredentialsReport,
 ) -> Result<(), Error> {
     let state = initial_parameters::condition_state(
         &cluster.spec.initial_cluster_parameters,
@@ -325,18 +411,21 @@ async fn patch_status(
         Some(status) => status.conditions.as_slice(),
         None => &[],
     };
-    let conditions = initial_parameters::conditions(
+    let now = Time(Timestamp::now());
+    let mut conditions = initial_parameters::conditions(
         previous_conditions,
         state,
         cluster.metadata.generation,
-        Time(Timestamp::now()),
+        now.clone(),
     );
+    conditions.push(renewals.condition(previous_conditions, cluster.metadata.generation, now));
     let status = manifests::status(
         cluster,
         ready_replicas,
         initialization.phase,
         initialization.committed_parameters,
         conditions,
+        renewals.records().to_vec(),
     );
     clusters
         .patch_status(
@@ -532,6 +621,143 @@ mod tests {
             .await
             .expect("the controller reports the refusal");
         assert_eq!(action, Action::await_change());
+    }
+
+    /// A client whose API server answers one status patch of the NervixCluster `nervix` with
+    /// `stored`, after checking that the patch carries `records` as the credential reloads.
+    fn status_api(stored: NervixCluster, records: Vec<CredentialReload>) -> Api<NervixCluster> {
+        let response = serde_json::to_vec(&stored).expect("the resource serializes");
+        let service = tower::service_fn(move |request: http::Request<Body>| {
+            let response = response.clone();
+            let records = records.clone();
+            async move {
+                assert_eq!(request.method(), http::Method::PATCH);
+                assert_eq!(
+                    request.uri().path(),
+                    "/apis/nervix.io/v1alpha1/namespaces/nervix/nervixclusters/nervix/status"
+                );
+                let body = request
+                    .into_body()
+                    .collect_bytes()
+                    .await
+                    .expect("a status patch body");
+                let patch: serde_json::Value =
+                    serde_json::from_slice(&body).expect("the patch is JSON");
+                assert_eq!(
+                    patch,
+                    json!({ "status": { "credentialReloads": records } }),
+                    "the patch changes only the credential reloads"
+                );
+                Ok::<_, Infallible>(http::Response::new(Body::from(response)))
+            }
+        });
+        Api::namespaced(Client::new(service, "nervix"), "nervix")
+    }
+
+    fn reload() -> CredentialReload {
+        CredentialReload {
+            node: "node-2".to_string(),
+            pod_uid: "5f0c1d2e-3a4b-4c5d-8e6f-7a8b9c0d1e2f".to_string(),
+            certificate_sha256: "ab".repeat(32),
+            signaled_at: Time("2026-05-01T00:00:00Z".parse().unwrap()),
+            signals: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_recorded_reloads_are_confirmed_by_the_stored_status() {
+        let mut stored = cluster();
+        stored.metadata.namespace = Some("nervix".to_string());
+        stored.status = Some(NervixClusterStatus {
+            credential_reloads: vec![reload()],
+            ..Default::default()
+        });
+        let clusters = status_api(stored, vec![reload()]);
+
+        let kept = record_credential_reloads(&clusters, "nervix", &[reload()])
+            .await
+            .expect("the status is patched");
+
+        assert!(kept);
+    }
+
+    #[tokio::test]
+    async fn a_crd_that_drops_the_records_is_detected() {
+        let mut stored = cluster();
+        stored.metadata.namespace = Some("nervix".to_string());
+        stored.status = Some(NervixClusterStatus::default());
+        let clusters = status_api(stored, vec![reload()]);
+
+        let kept = record_credential_reloads(&clusters, "nervix", &[reload()])
+            .await
+            .expect("the status is patched");
+
+        assert!(!kept);
+    }
+
+    #[tokio::test]
+    async fn the_status_keeps_every_condition_and_the_credential_reloads() {
+        let mut cluster = cluster();
+        cluster.metadata.namespace = Some("nervix".to_string());
+        cluster.metadata.generation = Some(3);
+        cluster
+            .spec
+            .initial_cluster_parameters
+            .runtime_state_replica_count = Some(2);
+        let response = serde_json::to_vec(&cluster).expect("the resource serializes");
+        let service = tower::service_fn(move |request: http::Request<Body>| {
+            let response = response.clone();
+            async move {
+                assert_eq!(request.method(), http::Method::PATCH);
+                let body = request
+                    .into_body()
+                    .collect_bytes()
+                    .await
+                    .expect("a status patch body");
+                let patch: serde_json::Value =
+                    serde_json::from_slice(&body).expect("the patch is JSON");
+                let status = &patch["status"];
+                let conditions = status["conditions"]
+                    .as_array()
+                    .expect("the patch lists the conditions");
+                let types = conditions
+                    .iter()
+                    .map(|condition| condition["type"].as_str().expect("a condition type"))
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    types,
+                    vec![
+                        initial_parameters::CONDITION_TYPE,
+                        credential_reload::CONDITION_TYPE
+                    ]
+                );
+                assert_eq!(conditions[1]["status"], "False");
+                assert_eq!(conditions[1]["reason"], "NotAdopted");
+                assert_eq!(conditions[1]["observedGeneration"], 3);
+                assert_eq!(status["credentialReloads"], json!([reload()]));
+                Ok::<_, Infallible>(http::Response::new(Body::from(response)))
+            }
+        });
+        let clusters = Api::namespaced(Client::new(service, "nervix"), "nervix");
+        let renewals = CredentialsReport::of_node(
+            "node-2",
+            credential_reload::NodeState::NotAdopted,
+            vec![reload()],
+        );
+
+        patch_status(
+            &clusters,
+            &cluster,
+            3,
+            Initialization {
+                phase: Some(NervixClusterInitializationPhase::Initializing),
+                committed_parameters: None,
+                uncommitted_reason: None,
+            },
+            &renewals,
+        )
+        .await
+        .expect("the status is patched");
     }
 
     #[test]
