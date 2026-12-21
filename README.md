@@ -215,6 +215,20 @@ cluster disruption in its log.
 [Shutdown And Recovery](https://docs.nervix.io/snapshot/shutdown.html) describes
 what a node does in that time.
 
+If a vital service fails, Nervix gives the whole fatal shutdown 30 seconds by
+default. To give every new node process in a cluster 45 seconds, use a server
+image that supports fatal shutdown and set the cluster's pod startup option.
+
+```yaml
+spec:
+  fatalShutdownTimeoutSeconds: 45
+```
+
+Use whole seconds. Zero requests immediate exit, and removing the field
+restores the server default at the next rollout. The 600-second planned move
+timeout and the 720-second Kubernetes termination grace period have their own
+purposes and settings.
+
 ## Interconnect certificates
 
 Nervix nodes authenticate their node-to-node traffic with mutual TLS. For each

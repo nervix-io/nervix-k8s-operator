@@ -37,6 +37,7 @@ const LOCAL_SESSION_ENDPOINT: &str = "http://127.0.0.1:47391";
 /// initializes.
 const INITIAL_PASSWORD_ENV: &str = "NERVIX_INITIAL_USER_PASSWORD";
 const COMMON_NODE_TAGS_ENV: &str = "NERVIX_OPERATOR_COMMON_NODE_TAGS";
+const FATAL_SHUTDOWN_TIMEOUT_ENV: &str = "NERVIX_SHUTDOWN_FATAL_TIMEOUT";
 const GRPC_PORT: i32 = 47391;
 /// The port every node's interconnect listener binds, which the operator also connects to when it
 /// reads the certificate a node presents.
@@ -332,6 +333,13 @@ fn container(cluster: &NervixCluster, mode: StatefulSetMode, tags: &NodeTagArgum
         && let Some(secret_ref) = &spec.initial_user_password_secret_ref
     {
         env.push(secret_env(INITIAL_PASSWORD_ENV, secret_ref));
+    }
+    if let Some(seconds) = spec.fatal_shutdown_timeout_seconds {
+        env.push(EnvVar {
+            name: FATAL_SHUTDOWN_TIMEOUT_ENV.to_string(),
+            value: Some(format!("{seconds}s")),
+            ..Default::default()
+        });
     }
     let tag_setup = node_tags_setup(tags, &mut env);
 
@@ -732,6 +740,42 @@ mod tests {
                 .split_once('=')
                 .expect("each requirement is key=value");
             assert_eq!(pod_labels.get(key).map(String::as_str), Some(value));
+        }
+    }
+
+    #[test]
+    fn fatal_shutdown_timeout_reaches_each_node_in_every_stateful_set_mode() {
+        let original = cluster();
+        let mut resource = serde_json::to_value(&original).expect("the cluster is serializable");
+        resource["spec"]["fatalShutdownTimeoutSeconds"] = serde_json::json!(45);
+        let configured: NervixCluster =
+            serde_json::from_value(resource).expect("the cluster setting is valid");
+
+        for mode in [
+            StatefulSetMode::Initializing,
+            StatefulSetMode::RemovingCredentials,
+            StatefulSetMode::Running,
+        ] {
+            let defaults = stateful_set(&original, mode).spec.unwrap();
+            let configured = stateful_set(&configured, mode).spec.unwrap();
+            let default_pod = defaults.template.spec.unwrap();
+            let configured_pod = configured.template.spec.unwrap();
+            let env = configured_pod.containers[0].env.as_ref().unwrap();
+            let timeout = env
+                .iter()
+                .find(|entry| entry.name == "NERVIX_SHUTDOWN_FATAL_TIMEOUT")
+                .expect("every node receives the configured fatal shutdown timeout");
+            assert_eq!(timeout.value.as_deref(), Some("45s"));
+            let default_env = default_pod.containers[0].env.as_ref().unwrap();
+            assert!(default_env.iter().all(|entry| entry.name != timeout.name));
+            assert_eq!(
+                configured_pod.termination_grace_period_seconds,
+                default_pod.termination_grace_period_seconds
+            );
+            assert_eq!(
+                configured_pod.containers[0].command,
+                default_pod.containers[0].command
+            );
         }
     }
 
@@ -1206,6 +1250,7 @@ mod tests {
                 nodes: Vec::new(),
                 storage: "20Gi".to_string(),
                 log_filter: None,
+                fatal_shutdown_timeout_seconds: None,
                 local_access: Some(LocalAccessSpec {
                     enabled: true,
                     bootstrap_grpc_node_port: 31390,

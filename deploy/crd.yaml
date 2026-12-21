@@ -32,6 +32,14 @@ spec:
               clusterId:
                 nullable: true
                 type: string
+              fatalShutdownTimeoutSeconds:
+                description: |-
+                  Seconds a node may spend shutting down after a fatal service failure.
+                  Omit this setting to use the server default. Zero forces exit immediately.
+                format: int32
+                minimum: 0.0
+                nullable: true
+                type: integer
               image:
                 type: string
               initialClusterParameters:

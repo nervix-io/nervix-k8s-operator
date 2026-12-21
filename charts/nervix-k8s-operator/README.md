@@ -56,6 +56,11 @@ The updated CRD accepts `spec.nodeTags` for tags shared by every node and
 `status.credentialReloads`, the signals the operator sent to finish a
 [certificate renewal](../../README.md#managed-renewal).
 
+To change the time a node has to exit after a vital service fails, use a Nervix
+image that supports fatal shutdown and set `spec.fatalShutdownTimeoutSeconds`
+in the `NervixCluster` resource. An omitted field uses the server's 30-second
+default. See the [shutdown sizing example](../../README.md#stopping-a-node).
+
 The chart's RBAC lets the operator get, create and patch Secrets, which hold
 each cluster's interconnect CA and its nodes' interconnect certificates, get and
 list pods, and exec into them. It execs into pods to commit a new cluster's

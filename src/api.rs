@@ -49,6 +49,11 @@ pub struct NervixClusterSpec {
     pub storage: String,
     #[serde(default)]
     pub log_filter: Option<String>,
+    /// Seconds a node may spend shutting down after a fatal service failure.
+    /// Omit this setting to use the server default. Zero forces exit immediately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0))]
+    pub fatal_shutdown_timeout_seconds: Option<i32>,
     #[serde(default)]
     pub local_access: Option<LocalAccessSpec>,
     #[serde(default)]
